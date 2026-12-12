@@ -1,6 +1,7 @@
 # DeltaOS Gym
 
-Linux and eBPF coding tasks for AI agents, graded by proofs and kernel tests.
+Linux and eBPF coding tasks for AI agents, graded by proofs, model checks, Linux and in-kernel
+tests or an exact oracle, depending on the task.
 
 Six [Harbor](https://github.com/harbor-framework/harbor) tasks in which a coding agent makes one exact
 change to Linux or eBPF code and leaves everything else as it was. Each grader uses the strongest
@@ -8,7 +9,12 @@ check that fits its task (a CBMC proof over every input, an exhaustive model che
 schedules, real launches on Linux, or the compiled BPF run inside the kernel) and writes a receipt
 that lists each claim and the evidence behind it.
 
-**Write-up: https://zozo123.github.io/deltaos-gym/**
+**Site: https://zozo123.github.io/deltaos-gym/**
+
+By [Yossi Eliaz](https://github.com/zozo123) · [Collected works](https://zozo123.github.io/) ·
+Related: [ForgeFS](https://github.com/zozo123/forgefs), isolated workspaces for concurrent coding
+agents · [sandboxed-shell](https://github.com/zozo123/sandboxed-shell), an agent's shell commands in
+an OpenShell sandbox
 
 ## Why the graders were rewritten
 
