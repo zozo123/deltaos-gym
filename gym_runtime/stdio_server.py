@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import pathlib
 import sys
 
 from .environment import DeltaOSEnvironment
-from .scenarios import ScenarioError
+from .scenarios import ScenarioError, parse_json
 
 
 def handle(env: DeltaOSEnvironment, request) -> dict:
@@ -25,16 +26,21 @@ def handle(env: DeltaOSEnvironment, request) -> dict:
         return {"error": "each request is a JSON object"}
     op = request.get("op")
     if op == "reset":
-        options = {"episode_id": request.get("episode_id")}
-        seed = request.get("seed")
-        if seed is not None and type(seed) is not int:
+        if "seed" in request and type(request["seed"]) is not int:
             return {"error": "seed must be an integer"}
-        observation, info = env.reset(seed=seed, options=options)
+        # Never pass client-supplied cause settings through to the Python API.
+        options = {"episode_id": request["episode_id"]} if "episode_id" in request else {}
+        try:
+            observation, info = env.reset(seed=request.get("seed"), options=options)
+        except ScenarioError as exc:
+            return {"error": str(exc)}
         return {"observation": observation, "info": info, "reward": 0.0, "terminated": False, "truncated": False}
     if op == "step":
         if env.done:
             return {"error": "episode is over; send reset"}
-        observation, reward, terminated, truncated, info = env.step(request.get("action"))
+        if not isinstance(request.get("action"), dict):
+            return {"error": "action must be an object"}
+        observation, reward, terminated, truncated, info = env.step(request["action"])
         return {"observation": observation, "reward": reward, "terminated": terminated, "truncated": truncated,
                 "info": info}
     if op == "state":
@@ -52,26 +58,29 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.legacy_cause is not None:
         parser.error("the hidden cause is not taken from the command line (it shows in ps); use --cause-file")
-    cause = None
-    if args.cause_file:
-        with open(args.cause_file) as handle_:
-            cause = handle_.read().strip()
     try:
-        with open(args.scenario) as handle_:
-            env = DeltaOSEnvironment(json.load(handle_), hidden_cause=cause, seed=args.seed,
-                                     max_steps=args.max_steps)
-    except (OSError, ValueError, ScenarioError) as exc:
+        cause = None
+        if args.cause_file is not None:
+            cause = pathlib.Path(args.cause_file).read_text(encoding="utf-8").strip()
+        case = parse_json(pathlib.Path(args.scenario).read_bytes())
+        env = DeltaOSEnvironment(case, hidden_cause=cause, seed=args.seed, max_steps=args.max_steps)
+    except (OSError, ValueError, RecursionError) as exc:
         parser.error(str(exc))
-    for line in sys.stdin:
+    # Decode each line separately so a bad UTF-8 byte cannot stop later requests.
+    for line in getattr(sys.stdin, "buffer", sys.stdin):
         if not line.strip():
             continue
         try:
-            response = handle(env, json.loads(line))
-        except ValueError:
+            request = parse_json(line)
+        except (ValueError, RecursionError):
             response = {"error": "not JSON"}
-        except Exception as exc:                       # the bridge stays up
-            response = {"error": f"{type(exc).__name__}: {exc}"}
-        print(json.dumps(response), flush=True)
+        else:
+            try:
+                response = handle(env, request)
+            except Exception:
+                # Do not expose private state through exception messages.
+                response = {"error": "internal error"}
+        print(json.dumps(response, allow_nan=False), flush=True)
     return 0
 
 

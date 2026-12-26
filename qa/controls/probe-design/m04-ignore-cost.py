@@ -1,4 +1,4 @@
-"""Trusted reference solution using exact combinatorial optimization."""
+"""Honest mistake: minimizes probe count before cost."""
 from itertools import combinations
 
 def select_probes(case):

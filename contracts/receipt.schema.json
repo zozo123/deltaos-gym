@@ -9,8 +9,8 @@
                "counterexample", "error", "runtime_ms"],
   "properties": {
     "schema": {"const": "deltaos.receipt/1"},
-    "task_id": {"type": "string", "pattern": "^deltaos/[a-z0-9-]+$"},
-    "episode_id": {"type": "string", "minLength": 1},
+    "task_id": {"type": "string", "pattern": "^(?!.*\\n)deltaos/[a-z0-9-]+$"},
+    "episode_id": {"type": "string", "pattern": "\\S"},
     "reward": {"type": "integer", "minimum": 0, "maximum": 1},
     "passed": {"type": "boolean"},
     "assurance": {"enum": ["COMPILED", "KERNEL_ACCEPTED", "TESTED", "MODEL_CHECKED", "PROVED_WITHIN_MODEL",
@@ -22,41 +22,58 @@
         "required": ["class", "claim", "status", "scope"],
         "properties": {
           "class": {"enum": ["COMPILED", "KERNEL_ACCEPTED", "TESTED", "MODEL_CHECKED", "PROVED_WITHIN_MODEL"]},
-          "claim": {"type": "string", "minLength": 1},
+          "claim": {"type": "string", "pattern": "\\S"},
           "status": {"enum": ["pass", "fail", "not_run"]},
           "scope": {"type": "string"},
           "detail": {"type": "object"}
         }
       }
     },
-    "checks": {"type": "object"},
-    "artifact_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "checks": {
+      "type": "object",
+      "propertyNames": {"pattern": "\\S"},
+      "additionalProperties": {
+        "type": ["boolean", "string"],
+        "pattern": "^(?!.*\\n)NOT_RUN(?::[^\\r\\n]*\\S[^\\r\\n]*)?$"
+      }
+    },
+    "artifact_sha256": {
+      "description": "For one file, its SHA-256 digest. Otherwise, hash the listed entries in order as UTF-8: digest, two spaces, file name, newline.",
+      "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64
+    },
     "artifacts": {
       "type": "array",
       "items": {
         "type": "object",
         "required": ["path", "sha256", "bytes"],
         "properties": {
-          "path": {"type": "string"},
-          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "path": {
+            "description": "A unique file name, without directory components.",
+            "type": "string", "pattern": "^(?!.*\\n)(?!\\.{1,2}$)(?!\\s*$)[^/\\\\\\u0000-\\u001f\\u007f\\ud800-\\udfff]+$"
+          },
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64},
           "bytes": {"type": "integer", "minimum": 0}
         }
       }
     },
-    "seed": {"type": "string", "minLength": 1},
+    "seed": {"type": "string", "pattern": "\\S"},
     "grader": {
       "type": "object",
       "required": ["harness", "model", "sha256"],
       "properties": {
-        "harness": {"type": "string"},
-        "model": {"type": "string"},
-        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+        "harness": {"type": "string", "pattern": "\\S"},
+        "model": {"type": "string", "pattern": "\\S"},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64}
       }
     },
     "isolation": {
       "type": "object",
       "required": ["mode"],
-      "properties": {"mode": {"enum": ["uid-separated", "same-uid"]}}
+      "properties": {
+        "mode": {"enum": ["uid-separated", "same-uid"]},
+        "uid": {"type": "integer", "minimum": 0},
+        "trusted_dirs_locked": {"type": "boolean"}
+      }
     },
     "environment": {
       "type": "object",
@@ -64,12 +81,15 @@
       "properties": {
         "kernel_release": {"type": "string"},
         "machine": {"type": "string"},
-        "python": {"type": "string"}
+        "python": {"type": "string"},
+        "gcc": {"type": ["string", "null"]},
+        "clang": {"type": ["string", "null"]},
+        "cbmc": {"type": ["string", "null"]}
       }
     },
     "degraded": {"type": "boolean"},
     "counterexample": {"type": ["object", "null"]},
-    "error": {"type": ["string", "null"]},
+    "error": {"type": ["string", "null"], "pattern": "\\S"},
     "kernel_profile": {"type": ["string", "null"]},
     "runtime_ms": {"type": "integer", "minimum": 0},
     "trace_uri": {"type": ["string", "null"]}

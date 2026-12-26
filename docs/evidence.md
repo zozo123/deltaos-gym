@@ -1,61 +1,112 @@
 # Evidence classes and receipts
 
-Every grading run writes `receipt.json` next to `reward.txt`. The reward is one bit.
-The receipt says what that bit rests on, one claim at a time.
+A receipt is the record of one grading run. The [shared grading code](../harness/deltaos_harness.py)
+starts with `0` in `reward.txt`. It writes `receipt.json` and an identical
+`feedback.json`, then replaces `reward.txt` with the final reward. Look in
+`/logs/verifier` unless `DELTAOS_LOGS` specifies another directory.
+A normal exit does not imply a pass. Check the reward and the verdict.
 
-| Class | What was established | What it does not establish |
+## How to read a receipt
+
+The [schema](../contracts/receipt.schema.json) defines the receipt format.
+On a pass, `passed` is `true` and `reward` is `1`. A pass requires a recorded
+submission, a `true` check and passing evidence. No check or evidence entry
+may fail. A `NOT_RUN:` message in `checks` marks a skipped check, not a success.
+
+Each `evidence` entry names a `claim`, its `class`, a `status` (`pass`, `fail` or
+`not_run`) and a `scope`. Only `pass` supports the claim.
+
+| Class | What passing evidence means | Limit |
 |---|---|---|
-| `COMPILED` | The artifact builds for its target (for example into a BPF object). | Anything about behaviour. |
-| `KERNEL_ACCEPTED` | A named running kernel's verifier loaded the BPF program. | That the program does what the task asked. The verifier checks safety. |
-| `TESTED` | The artifact gave the contract's answer on a stated number of cases. | Inputs that were not run. |
-| `MODEL_CHECKED` | A property holds on every state of a finite, stated model (for example every fault schedule within bounds). | Behaviour outside the model's bounds or outside what the model describes. |
-| `PROVED_WITHIN_MODEL` | A property holds for every input under stated semantics (CBMC's C semantics, or exhaustive enumeration of a small domain). | Compiler bugs, hardware, and anything the semantics leave out. |
-| `REFUTED` | A counterexample was found. It is in the receipt. | - |
-| `UNKNOWN` | The grader reached no verdict (crash, timeout, missing tool). Reward is 0. | - |
+| `COMPILED` | The file built for the named target. | The program need not have run. |
+| `KERNEL_ACCEPTED` | The named Linux kernel loaded a BPF program (code that runs inside the kernel). | The kernel checks safety, not the task contract. Read the claim to see what attached. |
+| `TESTED` | The results matched the contract on the cases run. | No claim about untested cases. |
+| `MODEL_CHECKED` | The property held for every case in a bounded model, such as the allowed sequences of file-system errors. | The model is not a real disk or an unbounded run. |
+| `PROVED_WITHIN_MODEL` | The property held for every input under the stated rules, by proof or complete enumeration. | A proof about C source is not a proof about compiled instructions. |
 
-No class implies another. A receipt's `assurance` field is a one-word summary (the
-strongest class with passing evidence); the `evidence` list is the statement.
-
-## What is in a receipt
+On a pass, `assurance` is the last class in this table with passing evidence.
+No class implies another. For example, this is **one entry**, not a whole receipt,
+from the [Linux 7.1.4 release report](../qa/reports/release-report.json)
+(`tasks` → `egress-policy-delta` → `reference_evidence`):
 
 ```json
 {
-  "schema": "deltaos.receipt/1",
-  "task_id": "deltaos/egress-policy-delta",
-  "reward": 1,
-  "assurance": "PROVED_WITHIN_MODEL",
-  "evidence": [
-    {"class": "COMPILED", "claim": "policy_decide compiles into the cgroup/connect4 BPF object", "status": "pass", "scope": "clang -target bpf -O2 -mcpu=v3; not loaded by a kernel at this point"},
-    {"class": "TESTED", "claim": "policy_decide returns the contract's answer", "status": "pass", "scope": "27864 cases on the BPF-preprocessed source built natively: ..."},
-    {"class": "PROVED_WITHIN_MODEL", "claim": "for all 2^113 inputs policy_decide equals the contract and has no undefined behaviour", "status": "pass", "scope": "cbmc 5.95.1; C semantics of the BPF-preprocessed source ..."},
-    {"class": "KERNEL_ACCEPTED", "claim": "the kernel verifier loads the cgroup/connect4 program", "status": "pass", "scope": "Linux 7.1.4 x86_64"},
-    {"class": "TESTED", "claim": "real connect() calls follow the contract with the program attached", "status": "pass", "scope": "192 connect() calls (TCP and UDP, 4 uids) ..."}
-  ],
-  "artifact_sha256": "...",
-  "seed": "762addf2978da6d6069b81937089ba8c",
-  "grader": {"harness": "1.0.0", "model": "c-decision-function/1", "sha256": "..."},
-  "isolation": {"mode": "uid-separated", "uid": 65534, "trusted_dirs_locked": true},
-  "environment": {"kernel_release": "7.1.4", "gcc": "...", "clang": "...", "cbmc": "..."},
-  "degraded": false,
-  "counterexample": null
+  "class": "KERNEL_ACCEPTED",
+  "claim": "the kernel verifier loads the cgroup/connect4 program",
+  "status": "pass",
+  "scope": "Linux 7.1.4 x86_64"
 }
 ```
 
-- `artifact_sha256` ties the evidence to exact bytes.
-- `seed` replays the episode: `DELTAOS_SEED=<seed>` draws the same hidden cases.
-- `grader.sha256` is a digest of the whole `tests/` directory that produced the verdict.
-- `isolation.mode` is `uid-separated` when the grader ran as root and candidate code ran
-  as another user; `same-uid` otherwise (local runs of trusted fixtures only).
-- `degraded` is true only when `DELTAOS_ALLOW_DEGRADED=1` let a run continue without a
-  required tool. A degraded receipt never claims the tier it skipped.
+Here `cgroup/connect4` checks outgoing Internet Protocol version 4 (IPv4)
+connection requests from a group of processes. The same release run reports
+`PROVED_WITHIN_MODEL` for the C function. Separate
+`TESTED` entries cover 27,864 cases on the host, those cases in the kernel
+and 192 real `connect()` calls. Loading alone establishes none of these.
+The [current grader](../tasks/egress-policy-delta/tests/grade.py) covers more
+inputs. These counts apply only to the recorded run.
 
-`contracts/receipt.schema.json` is the schema, `scripts/validate_receipt.py` checks it,
-and `scripts/receipt_gate.py` checks that a receipt covers a given file before you act on it.
+On failure, `reward` is `0` and `assurance` is one of two **verdicts**, not
+evidence classes:
 
-## Tiers that need a kernel
+- `REFUTED`: the grader rejected the submission. `counterexample` gives the
+  reason, which may be a failing input, a build failure or an incomplete proof.
+- `UNKNOWN`: the grader could not decide. Check `error` for a missing tool or
+  other grading error.
 
-Loading candidate BPF into a kernel is off by default. `DELTAOS_KERNEL_TIER=auto` runs
-the kernel tier when the grader can load BPF; `required` fails the run when it cannot.
-Use it only in a disposable VM or privileged container. The tier loads the program
-(the verifier decides), attaches it where the task says, and runs the task's cases
-inside the kernel. Nothing is left attached afterwards.
+## What was graded
+
+- `task_id` and `episode_id` identify the task and run. The `seed` is the
+  value used to generate random cases. To replay them with the same grader,
+  set `DELTAOS_SEED` for the verifier,
+  or pass `--seed` to [grade_local.py](../scripts/grade_local.py).
+- `artifacts` lists file names, byte counts and SHA-256 hashes (fingerprints
+  of the file contents). For a single file, `artifact_sha256` is its hash.
+- `grader.harness` identifies the shared grading code version. `grader.model`
+  names the task's model (the `MODEL` constant in its `tests/grade.py`).
+  `grader.sha256` covers the task's `tests/` file names and contents, excluding
+  `__pycache__`. `environment` records the kernel, machine, Python and tools.
+- `isolation.mode` is `uid-separated` when a Linux grader running as root uses
+  a separate user ID for candidate processes. `same-uid` is for trusted inputs
+  only. See the [threat model](grader-threat-model.md).
+- `degraded: true` means `DELTAOS_ALLOW_DEGRADED=1` let grading continue
+  without a required tool. For example, if the C Bounded Model Checker (CBMC)
+  is missing, the grader skips `proof_all_inputs`. Leaving optional kernel
+  checks off does not make the run degraded.
+
+## Optional kernel checks
+
+The [three BPF tasks](design.md) have an optional set of kernel checks.
+Run them only in a disposable virtual machine with the necessary privileges.
+The verifier reads `DELTAOS_KERNEL_TIER`:
+
+- `off` (default): do not load candidate BPF.
+- `auto`: try a small BPF load first. If unavailable, record skipped checks.
+- `required`: fail if the load capability is unavailable.
+
+The local grading script clears inherited `DELTAOS_*` settings. Use `--kernel`
+there to require this tier. A required tier does not guarantee every possible
+attachment; see the [detector's fallback](shirudo.md).
+
+## Checking a receipt
+
+[validate_receipt.py](../scripts/validate_receipt.py) checks the format and
+consistency of the verdict. A valid receipt can record a failure. Save the
+output to a regular file: the validator rejects pipes and symbolic links.
+
+From the repository root on Linux, use Bash and Python with `tomllib` for this
+trusted example. The temporary `sh` link lets the local runner use Bash for
+the task's test script without changing the system shell.
+
+```sh
+out=$(mktemp -d)
+ln -s /bin/bash "$out/sh"
+PATH="$out:$PATH" python3 scripts/grade_local.py probe-design oracle --print > "$out/receipt.json" &&
+  python3 scripts/validate_receipt.py "$out/receipt.json"
+```
+
+[receipt_gate.py](../scripts/receipt_gate.py) also requires a pass without
+degradation, matching file names, sizes and hashes, and passing evidence for
+each `--require` class. By default the receipt must record a separate non-root
+user ID for submissions and restricted access to the test and result directories.
+Receipts are unsigned: neither script authenticates the producer.

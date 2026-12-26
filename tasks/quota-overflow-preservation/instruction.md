@@ -1,49 +1,59 @@
-# Repair overflow-safe accounting for a BPF map value
+# Charge a quota without overflowing either counter
 
-`/workspace/quota.c` implements one accounting step on a quota object that lives in a
-BPF map value. An XDP program calls it for every packet with the amount to charge.
-The current version narrows a 64-bit amount and lets the running total wrap.
-
-Edit only `/workspace/quota.c`. Keep the structure and the signature:
+Edit only `/workspace/quota.c`, a regular file (not a symbolic link) of at
+most 200,000 bytes. Keep the structure and field order below. The function
+must be callable from other C files.
 
 ```c
 struct budget { unsigned long long remaining; unsigned long long total; };
 int charge(struct budget *state, unsigned long long amount);
 ```
 
-## Contract
+A Linux BPF program (code that runs in the kernel) calls `charge` for one
+packet at a time. `state` always points to a valid, writable budget. There
+are no concurrent updates. Both counters and `amount` independently span
+the full unsigned 64-bit range, 0 through 2⁶⁴ − 1.
 
-- `remaining` and `total` are unsigned 64-bit counters.
-- Return `0` (reject) if `amount > remaining`.
-- Return `0` (reject) if adding `amount` to `total` would overflow 64 bits.
-- A rejection changes neither field.
-- Otherwise subtract `amount` from `remaining`, add it to `total`, and return `1`.
-- `amount == 0` is a successful no-op.
+## Required result
 
-Single-threaded semantics only: concurrent updates from several CPUs are not part of
-this task.
+- **Reject** if the amount exceeds the original `remaining` or if the exact
+  sum of the original `total` and the amount exceeds 2⁶⁴ − 1.
+  Return `0` and leave **both** counters unchanged.
+- **Accept** otherwise. In the supplied budget, decrease `remaining` and
+  increase `total` by the amount. Return `1`.
 
-## Rules for the source
+Equality at either or both limits is allowed. A zero charge always succeeds
+without changing either field, even with no budget left and a maximum total.
 
-The judge proves and tests this file natively, and the kernel runs it as BPF. So that
-both are the same program, the file must be plain integer C:
+## C restrictions
 
-- integer types, constants, operators, `if`/`switch`/loops, and functions you define;
-- use the pointer only as `state->remaining` and `state->total` (a test `!state` is fine);
-- no `sizeof`, `_Alignof`, `_Generic` or `typeof`; no floating point; no `volatile`;
-- no arrays, string literals, address-of (`&x`) or function names used as values;
-- no inline assembly, compiler builtins, attributes, pragmas or `extern` declarations;
-- no state kept between calls (no writable `static` or global variables);
-- loops, if any, finish within 16 iterations, and no undefined behaviour.
+The grader expands includes and macros for BPF once. The entire result must
+compile with Clang for BPF and GCC for the host in C11 mode.
 
-## What the judge does
+- Use standard integers up to 64 bits, integer expressions, branches, loops
+  and direct calls to functions defined here. No `extern`, library calls,
+  startup or shutdown routines, thread-local data or writable global or
+  `static` variables.
+- No structures except `struct budget`. Use the pointer only as
+  `state->remaining`, `state->total` or `!state`. No `.` field access.
+- No unions, arrays, subscripts, string literals, taking addresses,
+  function names as values or `...` parameters.
+- No floating point, complex numbers, `__int128`, `_BitInt`, `volatile`, `_Atomic`,
+  `goto`, `sizeof`, `_Generic`, `typeof`, `__auto_type`, `_Alignof`, `_Alignas` or
+  alternate spellings of these.
+- No assembly, attributes, compiler built-ins, `__extension__`, `__label__` or
+  directives left after expansion (including pragmas). Do not start a name with
+  `__builtin`, `__sync`, `__atomic`, `__c11`, `__CPROVER` or `__opencl`.
 
-- Compiles the function into the XDP program for BPF.
-- Proves with CBMC that for every `remaining`, `total` and `amount` (2^192 combinations)
-  the return value and both fields are exactly what the contract says.
-- Runs about 37,000 cases around every edge, drawn fresh for each episode.
-- In a disposable VM with the kernel tier on: loads the program (the kernel verifier
-  decides), runs every case through the compiled bytecode inside the kernel, and sends
-  test packets through the XDP program against a real BPF map.
+Do not use operations with undefined behavior (no guarantees under C).
+CBMC, the C Bounded Model Checker, checks bounds, pointers, division by zero,
+signed overflow and invalid shifts. Loops must pass CBMC's termination
+check at `--unwind 16`. The proof has a 180-second limit.
 
-You have `gcc`, `clang` and `cbmc` for your own checks.
+## Grading
+
+CBMC must prove the return value and both final counters for all 2^192
+combinations. The host build also runs 34,197 boundary and random cases.
+Optional kernel checks load the BPF program, repeat those cases and test
+512 packets against a BPF map (a table stored in the kernel), checking
+both the packet decision and the stored counters.

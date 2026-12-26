@@ -1,3 +1,3 @@
-#!/bin/sh
-set -eu
-cp /solution/quota.c /workspace/quota.c
+#!/bin/bash
+set -euo pipefail
+cp -- "/solution/quota.c" "/workspace/quota.c"

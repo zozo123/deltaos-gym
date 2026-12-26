@@ -1,58 +1,421 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DeltaOS Gym · Linux systems tasks</title>
-<meta name="description" content="Six Linux coding tasks with public graders. Read the requirements, run a task with Harbor, and inspect the results.">
-<meta property="og:title" content="DeltaOS Gym · Linux systems tasks">
-<meta property="og:description" content="Six small changes to Linux and eBPF code. Each task states exactly which behavior must hold.">
-<style>
-:root{color-scheme:dark;--bg:#111415;--text:#f0f1ec;--muted:#b2bbb7;--rule:#3b4341;--accent:#a4e8bb;--mono:ui-monospace,Consolas,monospace}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif}
-main{max-width:64rem;margin:auto;padding:0 clamp(1.1rem,5vw,4rem) 3rem}
-header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:.7rem 1.4rem}
-header{justify-content:space-between;padding:1.2rem 0;border-bottom:1px solid var(--rule);font: .88rem var(--mono)}
-a{color:var(--accent);text-underline-offset:.23em}
-a:focus-visible{outline:2px solid currentColor;outline-offset:4px}
-header strong{letter-spacing:-.04em}
-h1{font:600 clamp(2.4rem,7vw,4.8rem)/1.03 var(--mono);letter-spacing:-.075em;margin:0}
-.hero{padding:clamp(2.5rem,6vw,5rem) 0 1rem}
-.hero p{max-width:38rem;font-size:1.15rem;color:var(--muted)}
-h2{font:600 1.45rem var(--mono);letter-spacing:-.04em;margin:2.25rem 0 .9rem}
-ul{list-style:none;padding:0;margin:0}
-li{display:grid;grid-template-columns:minmax(12rem,1fr) 2fr;gap:1rem;padding:.85rem 0;border-top:1px solid var(--rule)}
-li:last-child{border-bottom:1px solid var(--rule)}
-li a{font-weight:620}
-li span,footer{color:var(--muted)}
-pre{overflow:auto;background:#1d2321;padding:1rem;border-left:3px solid var(--accent);line-height:1.65}
-code,pre{font-family:var(--mono)}
-footer{margin-top:3rem;border-top:1px solid var(--rule);padding-top:1rem;font:.85rem var(--mono)}
-@media(max-width:620px){li{grid-template-columns:1fr;gap:.2rem}header{align-items:flex-start}pre{font-size:.83rem}}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeltaOS Gym — Linux tasks for coding agents</title>
+  <meta name="description" content="Run [[TASKS]] Linux coding tasks with Harbor and see how each grader checks a change to a C or Python file.">
+  <meta property="og:title" content="DeltaOS Gym — Linux tasks for coding agents">
+  <meta property="og:description" content="Read the task instructions, run a reference solution and check the recorded grader results.">
+  <style>
+    :root {
+      --paper: #faf9f6;
+      --ink: #191a18;
+      --muted: #545650;
+      --line: #deded7;
+      --accent: #ff601c;
+      --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 1rem/1.55 system-ui, sans-serif;
+      letter-spacing: -.012em;
+    }
+    header, main, footer { width: min(90%, 70rem); margin: auto }
+    header, nav, footer, .brand, .button, .actions, .heading, .bar {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+    }
+    header, footer, .heading, .bar { justify-content: space-between }
+    header { min-height: 5rem; border-bottom: 1px solid var(--line) }
+    nav { gap: clamp(1rem, 3vw, 2.25rem); font-size: .94rem; font-weight: 550 }
+    a { color: inherit; text-underline-offset: .22em }
+    a:hover { text-decoration-thickness: 2px }
+    header a, .button, .card, .heading a, .links a { text-decoration: none }
+    :focus-visible { outline: 3px solid #185fc6; outline-offset: 4px }
+    :target { scroll-margin-top: 1.5rem }
+    .skip:not(:focus) { position: absolute; clip-path: inset(50%) }
+    .skip:focus { display: block; padding: 1rem; text-align: center }
+    .brand { gap: .55rem; font-size: 1.14rem; font-weight: 750; letter-spacing: -.05em }
+    .version, .count {
+      padding: .2rem .4rem;
+      border-radius: .3rem;
+      color: var(--muted);
+      background: #eeede8;
+      font: 500 .8rem/1.2 var(--mono);
+      letter-spacing: 0;
+    }
+    .button {
+      display: inline-flex;
+      justify-content: center;
+      gap: .6rem;
+      min-height: 3rem;
+      padding: .6rem 1.15rem;
+      border: 1px solid #cdcec7;
+      border-radius: .5rem;
+      background: #fff;
+      font-size: .95rem;
+      font-weight: 620;
+    }
+    .github { min-height: 2.5rem; padding: .4rem .8rem; font-size: .9rem }
+    .button:hover { border-color: var(--ink) }
+    .primary { background: var(--accent); border-color: var(--accent); color: #141412 }
+    .primary:hover { background: #ff783d; border-color: #ff783d }
+    nav a:hover, .heading a:hover, .links a:hover { text-decoration: underline }
+    .arrow { font: 1.18rem/1 system-ui, sans-serif; margin-left: .25rem }
+
+    h1, h2, h3, p, pre, ul { margin: 0 }
+    h1, h2, h3 { line-height: 1.15; letter-spacing: -.045em }
+    h1 { font-size: clamp(3rem, 7.1vw, 5.5rem); letter-spacing: -.075em; margin: .14em 0 .2em }
+    h2 { font-size: clamp(1.75rem, 3vw, 2.1rem); font-weight: 680 }
+    h3 { font-size: 1.28rem; letter-spacing: -.035em; font-weight: 660 }
+    p { color: var(--muted); text-wrap: pretty }
+    ul { list-style: none; padding: 0 }
+    code, pre { font-family: var(--mono) }
+    .hero, .split { display: grid; align-items: center; grid-template-columns: 1.15fr 1fr; gap: 4% }
+    .hero { padding: clamp(2.5rem, 4vw, 3.75rem) 0 }
+    .eyebrow {
+      display: flex;
+      gap: .75rem;
+      align-items: center;
+      font: bold .82rem/1.4 var(--mono);
+      text-transform: uppercase;
+      letter-spacing: .1em;
+    }
+    .eyebrow::before { content: ""; width: 1.7rem; height: 3px; background: var(--accent) }
+    .hero p { max-width: 32rem; font-size: clamp(1.07rem, 1.6vw, 1.2rem); line-height: 1.55 }
+    .actions { margin-top: 1.75rem; flex-wrap: wrap }
+    .art { position: relative; isolation: isolate }
+    .art::before {
+      content: "";
+      position: absolute;
+      inset: -6% -3%;
+      z-index: -1;
+      background: radial-gradient(circle, #cecec5 1px, transparent 1.2px) center / 16px 16px;
+      mask-image: radial-gradient(ellipse, black 45%, transparent 76%);
+    }
+    .art svg { display: block; width: 100%; color: var(--ink) }
+
+    .heading { margin-bottom: 1.45rem }
+    .count { vertical-align: middle; padding: .22rem .5rem; font-size: .9rem }
+    .heading a { font-size: .91rem; font-weight: 550; color: var(--muted) }
+    .tasks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem }
+    .card {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      padding: 1.45rem;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: .8rem;
+      box-shadow: 0 2px 3px #20180004;
+    }
+    .card:hover, .card:focus-visible { border-color: #ba4a18 }
+    .card .arrow { color: #656762; font-size: 1.3rem }
+    .card:hover .arrow { color: #ad3904 }
+    .card svg { width: 1.8rem; height: 1.8rem; fill: none; stroke: #e94d0a; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
+    .card h3 { margin: 1rem 0 .5rem }
+    .card p { font-size: .96rem; line-height: 1.5; margin-bottom: 1.2rem }
+    .method { margin-top: auto; color: var(--muted); font: .82rem/1.5 var(--mono); letter-spacing: -.02em }
+    .method b { display: inline-block; font-weight: 600; color: #393a37; background: #f2f2ef; border-radius: .25rem; padding: .06rem .42rem; margin-right: .55rem }
+
+    .split {
+      grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
+      gap: 7%;
+      margin-top: 4rem;
+      padding-top: 4rem;
+      border-top: 1px solid var(--line);
+    }
+    .split p { margin-top: 1rem }
+    .split p a, strong, code { color: var(--ink) }
+    table { width: 100%; border-collapse: collapse; font-size: .95rem; font-variant-numeric: tabular-nums }
+    caption { font-size: 1.18rem; font-weight: 650; letter-spacing: -.03em; text-align: left; padding-bottom: .65rem }
+    th, td { padding: .8rem .35rem; border-bottom: 1px solid var(--line); text-align: right }
+    th:first-child { text-align: left; padding-left: 0 }
+    thead th { font-size: .85rem; color: var(--muted); font-weight: 550 }
+    tbody th { font-weight: 500 }
+    .results p { font-size: .92rem }
+    .terminal { background: #20211f; color: white; border-radius: .8rem }
+    .terminal .bar { min-height: 3rem; padding: .3rem 1.25rem; border-bottom: 1px solid #424340; font: .9rem var(--mono) }
+    button { cursor: pointer; color: inherit; background: none; border: 1px solid #858880; padding: .4rem .65rem; border-radius: .35rem; font: inherit }
+    button:hover { background: #40413e }
+    .terminal :focus-visible { outline-color: #ff996d }
+    pre { padding: 1.25rem; overflow-x: auto; font-size: .94rem; line-height: 2 }
+    pre code { color: inherit }
+    pre span::before { content: "$ "; color: #ff8751; user-select: none }
+    .links { align-items: start; grid-template-columns: 1fr 1fr }
+    .links h2 { font-size: 1.5rem; margin-bottom: 1rem }
+    .links a { display: flex; justify-content: space-between; align-items: center; padding: .68rem 0; border-bottom: 1px solid var(--line) }
+    .links .arrow { color: var(--muted) }
+    footer { flex-wrap: wrap; padding: 3rem 0 2rem; color: var(--muted); font-size: .9rem }
+
+    @media (max-width: 64rem) {
+      .tasks { grid-template-columns: repeat(2, 1fr) }
+      .split { grid-template-columns: 1fr; gap: 1.6rem; margin-top: 3rem; padding-top: 3rem }
+      .split p { max-width: 65ch }
+      .links { grid-template-columns: 1fr 1fr }
+    }
+    @media (max-width: 48rem) {
+      header { flex-wrap: wrap; padding: 1rem 0 .5rem }
+      nav { order: 1; width: 100%; justify-content: space-between; gap: .4rem }
+      nav a { padding: .5rem 0 }
+      .hero { grid-template-columns: 1fr; gap: 1rem; padding-bottom: 1.75rem }
+      h1 { font-size: clamp(2rem, 12.5vw, 4.5rem) }
+      .art { width: min(85%, 22rem); margin: auto }
+      .card { padding: 1.2rem }
+    }
+    @media (max-width: 40rem) {
+      .tasks, .links { grid-template-columns: 1fr }
+      .tasks { gap: .8rem }
+      .links { gap: 2rem }
+      .actions { gap: .6rem }
+      .button { padding-inline: .8rem; font-size: .9rem }
+      table { font-size: .88rem }
+      th, td { padding: .65rem .2rem }
+      pre { font-size: .875rem }
+    }
+    @media (max-width: 24rem) {
+      .version { display: none }
+      nav { font-size: .84rem }
+      .button { padding-inline: .6rem; gap: .4rem }
+    }
+  </style>
 </head>
-<body><main>
-<header><strong>DeltaOS Gym</strong><nav aria-label="Main"><a href="#tasks">Tasks</a><a href="#run">Run</a><a href="#results">Results</a><a href="https://github.com/zozo123/deltaos-gym">GitHub</a></nav></header>
-<section class="hero"><h1>Linux systems tasks</h1>
-<p>Six coding exercises for Linux and eBPF. Each asks for one change and specifies the behavior your code must preserve.</p></section>
-<h2 id="tasks">Tasks</h2>
-<ul>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/egress-policy-delta/instruction.md">Allow one connection</a><span>Let one user reach a specific address and port over TCP. Preserve every other network rule.</span></li>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/quota-overflow-preservation/instruction.md">Enforce a quota</a><span>Reject charges that exceed the budget or overflow the total. A rejected charge must leave both counters unchanged.</span></li>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/upatch-rpl-predicate/instruction.md">Detect an overflow</a><span>Flag exactly the inputs that overflow an 8-bit calculation in Linux IPv6 routing code.</span></li>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/vfs-crash-atomicity/instruction.md">Replace a file safely</a><span>After a crash, readers must see either the complete old file or the complete new one.</span></li>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/fd-capability-boundary/instruction.md">Launch a worker</a><span>Pass only the authorized file handle. Wait for the worker even if a signal interrupts the wait, and report failure if the worker fails.</span></li>
-<li><a href="https://github.com/zozo123/deltaos-gym/blob/main/tasks/probe-design/instruction.md">Diagnose a failing service</a><span>Choose the cheapest set of measurements that distinguishes every possible cause within the budget and probe limit.</span></li>
-</ul>
-<h2 id="run">Run a task</h2>
-<p>With Docker and <a href="https://www.harborframework.com/">Harbor</a> installed, run the reference solution for the file replacement task.</p>
-<pre><code>git clone https://github.com/zozo123/deltaos-gym
-cd deltaos-gym
-harbor run -p tasks/vfs-crash-atomicity -a oracle</code></pre>
-<h2 id="results">Grader results</h2>
-<p>On Linux [[KERNEL]], the graders rejected all [[NEG]] known incorrect solutions across [[WRONG_EPISODES]] runs. They accepted correct alternative implementations in [[POS_OK]] of [[POS_RUNS]] runs.</p>
-<p>Each run records which checks passed. Depending on the task, these include Linux tests, simulated crashes, or proofs over a stated model.</p>
-<nav aria-label="Evidence"><a href="https://github.com/zozo123/deltaos-gym/blob/main/qa/reports/release-report.json">Release results</a><a href="https://github.com/zozo123/deltaos-gym/blob/main/docs/evidence.md">How grading works</a></nav>
-<footer>DeltaOS Gym [[VERSION]] · Yossi Eliaz · MIT</footer>
-</main></body></html>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="#top">
+      <svg width="32" height="30" viewBox="0 0 32 30" aria-hidden="true">
+        <path fill="#fa5814" d="M16 1 32 29H0Zm0 11L9.5 24h13Z" fill-rule="evenodd"/>
+      </svg>
+      DeltaOS Gym <span class="version">v[[VERSION]]</span>
+    </a>
+    <nav aria-label="Main">
+      <a href="#tasks">Tasks</a>
+      <a href="#grading">Grading</a>
+      <a href="#run">Quickstart</a>
+      <a href="#docs">Docs</a>
+    </nav>
+    <a class="button github" href="[[REPO]]">
+      <svg width="19" height="19" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.49c-2.23.48-2.7-.95-2.7-.95-.36-.93-.89-1.17-.89-1.17-.73-.49.05-.49.05-.49.8.06 1.22.83 1.22.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.88.31-1.59.82-2.15-.08-.2-.35-1.02.08-2.12 0 0 .67-.21 2.2.82A7.6 7.6 0 0 1 8 3.86c.68 0 1.36.09 2 .27 1.53-1.03 2.2-.82 2.2-.82.43 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+      </svg>
+      GitHub <span aria-hidden="true">↗</span>
+    </a>
+  </header>
+
+  <main id="main">
+    <div class="hero">
+      <div>
+        <div class="eyebrow">Linux systems tasks</div>
+        <h1>DeltaOS Gym</h1>
+        <p>In each of [[TASKS]] tasks, a coding agent edits one C or Python file. The grader checks the requested change and the behavior that must stay the same.</p>
+        <div class="actions">
+          <a class="button primary" href="#run">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h8"/></svg>
+            Quickstart
+          </a>
+          <a class="button" href="#tasks">Explore tasks <span class="arrow" aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+      <div class="art" aria-hidden="true">
+        <svg viewBox="0 0 116 74" fill="#191a18" shape-rendering="crispEdges">
+          <!-- Pixel shapes share a unit grid. -->
+          <path fill="#e1dfd7" d="M10 58h93v2h5v2h-4v2h-9v2H45v-1H27v-1H12v-2H6v-2h4Z"/>
+          <path fill="#ff601c" d="M23 7h1v3h3v1h-3v3h-1v-3h-3v-1h3zm78 8h1v3h3v1h-3v3h-1v-3h-3v-1h3zM50 9h2v2h-2zM9 34h2v2H9z"/>
+          <path d="M9 20h1v2h2v1h-2v2H9v-2H7v-1h2zm33-8h1v2h2v1h-2v2h-1v-2h-2v-1h2zm63 25h1v2h2v1h-2v2h-1v-2h-2v-1h2z"/>
+
+          <!-- Penguin -->
+          <path d="M69 7h14v1h4v2h3v2h2v3h2v4h1v12h1v6h2v4h2v3h1v4h1v6h-1v2h-3v-1h-2v4h-3v2H61v-2h-3v-4h-2V43h2v-6h2v-5h1V18h1v-3h2v-3h2v-2h3z"/>
+          <path fill="#393b39" d="M70 9h12v1h4v2h3v2h2v3h1v5h-2v-4h-2v-3h-3v-2h-4v-1H70v1h-4v-2h4zm26 33h2v3h1v4h1v4h-2v-3h-1v-3h-1z"/>
+          <path fill="#fffdf7" d="M67 18h5v2h2v2h2v-3h2v-2h5v1h2v2h2v4h1v7h-1v3h-2v2h2v3h2v4h2v6h1v6h-3v4H65v-2h-4V45h1v-6h2v-4h1v-2h-2V22h2v-3h2z"/>
+          <path fill="#d6d5ce" d="M87 26h1v5h-1v3h-2v2h-3v-2h2v-2h2v-2h1zM64 55h10v-1h5v-2h7v7H65z"/>
+          <path d="M66 23h3v5h-3zm12 0h3v5h-3zM67 29h2v-1h6v1h2v1h1v3h-2v1h-2v1h-5v-1h-2v-1h-2v-3h2z"/>
+          <path fill="#ff691e" d="M68 30h7v1h1v1h-2v1h-5v-1h-2v-1h1z"/>
+          <path d="M84 40h4v2h2v6h-2v3h-3v2h-5v1h-7v-2h-2v-4h2v-2h5v-2h3v-2h3zM61 39h3v7h-2v4h-9v-4h2v-3h3v-2h3z"/>
+          <path fill="#393b39" d="M85 42h2v3h-3v2h-3v1h-5v-1h3v-2h3v-2h3zM59 44h3v2h-4v2h-3v-2h4z"/>
+          <path d="M59 54h9v1h3v2h2v3h-1v2H56v-2h-2v-3h2v-2h3zm27 1h7v1h3v2h1v4h-2v1h-4v1H80v-1h-2v-3h2v-2h3v-2h3z"/>
+          <path fill="#ff691e" d="M58 56h9v1h3v3H56v-2h2zm28 1h7v1h2v3h-4v1H80v-1h2v-2h4z"/>
+          <path fill="#ffa36b" d="M86 58h4v1h-4v1h-3v-1h3z"/>
+
+          <!-- Terminal and keyboard -->
+          <path d="M17 43h-5v1h-2v2H8v6h2v2h2v1h9v-2h-8v-1h-2v-2h-1v-3h2v-2h5z"/>
+          <path d="M18 20h32v1h4v1h3v2h1v20h-1v2h-3v1h-4v3h4v1h2v8h-2v2H17v-1h-2V50h2v-1h5v-1h-5v-1h-2V22h1v-1h2z"/>
+          <path fill="#d1d0c6" d="M17 22h30v24H17zm7 26h24v2H24zm-7 3h29v8H17z"/>
+          <path fill="#9c9e97" d="M48 22h2v1h4v1h2v20h-3v1h-5zm-1 30h7v6h-7z"/>
+          <path fill="#fffdf7" d="M17 22h29v1H18v22h-1zm0 29h29v1H18v6h-1z"/>
+          <path d="M21 25h21v1h2v15h-2v1H21v-1h-1V26h1zm29 1h1v7h-1zm2 0h1v7h-1zm-13 18h5v1h-5zm-19 10h14v2H20zm28 0h5v1h-5zm0 2h5v1h-5z"/>
+          <path fill="#393b39" d="M22 27h20v1H23v12h-1z"/>
+          <path fill="#ff702d" d="M25 30h2v1h1v1h2v3h-2v1h-1v1h-2v-2h1v-1h2v-1h-2v-1h-1zm6 5h6v2h-6zm9 19h3v2h-3z"/>
+          <path d="M49 55h25v2h2v2h2v4H44v-4h2v-2h3z"/>
+          <path fill="#d1d0c6" d="M50 56h22v2h2v1h2v2H46v-1h2v-2h2z"/>
+          <path fill="#646561" d="M51 57h3v1h-3zm4 0h3v1h-3zm4 0h3v1h-3zm4 0h3v1h-3zm4 0h3v1h-3zm-18 2h4v1h-4zm5 0h13v1H54zm14 0h4v1h-4z"/>
+        </svg>
+      </div>
+    </div>
+
+    <section aria-labelledby="tasks">
+      <div class="heading">
+        <h2 id="tasks">Tasks <span class="count">[[TASKS]]</span></h2>
+        <a href="[[REPO]]/tree/main/tasks">Task directory <span class="arrow" aria-hidden="true">↗</span></a>
+      </div>
+      <ul class="tasks">
+        <li>
+          <a class="card" href="[[BLOB]]tasks/egress-policy-delta/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M12 8v4m-7 4v-4h14v4"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Add a network rule</h3>
+            <p>Allow one new combination of user, address, port and protocol. Preserve all earlier permissions.</p>
+            <span class="method"><b>C</b>Proof + optional kernel tests</span>
+          </a>
+        </li>
+        <li>
+          <a class="card" href="[[BLOB]]tasks/quota-overflow-preservation/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M3 19a10 10 0 1 1 18 0ZM12 15l4-6M5 14h1m0-5 1 1m5-4v1m6 7h1"/><circle cx="12" cy="15" r="1"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Enforce a quota</h3>
+            <p>Reject charges over budget or too large for the total. Leave both counters unchanged on rejection.</p>
+            <span class="method"><b>C</b>Proof + optional kernel tests</span>
+          </a>
+        </li>
+        <li>
+          <a class="card" href="[[BLOB]]tasks/upatch-rpl-predicate/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M8 8V7a4 4 0 0 1 8 0v1M9 4 7 2m8 2 2-2M6 10 3 7m3 7H2m4 3-3 3m15-10 3-3m-3 7h4m-4 3 3 3M12 14v7"/><rect x="6" y="8" width="12" height="13" rx="5"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Check a routing header</h3>
+            <p>Flag exactly the inputs that make the list of addresses too long for the header’s length field.</p>
+            <span class="method"><b>C</b>Proof + optional kernel tests</span>
+          </a>
+        </li>
+        <li>
+          <a class="card" href="[[BLOB]]tasks/vfs-crash-atomicity/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Zm0 0v7h7M8 15l3 3 5-6"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Replace a file safely</h3>
+            <p>After a crash, readers must see the complete old file or the complete new one, never a partial write.</p>
+            <span class="method"><b>C</b>Crash simulation</span>
+          </a>
+        </li>
+        <li>
+          <a class="card" href="[[BLOB]]tasks/fd-capability-boundary/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="13" rx="2"/><path d="M7 9V7a5 5 0 1 1 10 0v2m-5 5v3"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Launch a worker</h3>
+            <p>Pass the worker one authorized open file. Keep the caller’s other files private and report the worker’s result.</p>
+            <span class="method"><b>C</b>Linux process tests</span>
+          </a>
+        </li>
+        <li>
+          <a class="card" href="[[BLOB]]tasks/probe-design/instruction.md">
+            <div class="bar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M2 12h5l4-10 4 20 3-10h4"/></svg>
+              <span class="arrow">↗</span>
+            </div>
+            <h3>Choose measurements</h3>
+            <p>Distinguish all possible causes of a service failure at the lowest cost. Stay within the budget and the limit on measurements.</p>
+            <span class="method"><b>Python</b>Exact cost comparison</span>
+          </a>
+        </li>
+      </ul>
+    </section>
+
+    <section class="split" aria-labelledby="grading">
+      <div>
+        <h2 id="grading">How grading works</h2>
+        <p>A separate program grades each submission. The score is <strong>1</strong> if all required checks pass and <strong>0</strong> otherwise.</p>
+        <p>Each run writes a <a href="[[BLOB]]docs/evidence.md">receipt</a>, a file listing the checks, their results and their limits.</p>
+        <p>Proofs cover C source under the stated rules, not the compiled code. Optional tests run the compiled programs inside the Linux kernel, the core of the operating system. Crash tests simulate a file system, not a real disk.</p>
+      </div>
+      <div class="results" id="results">
+        <table>
+          <caption>v[[VERSION]] grader results · Linux [[KERNEL]]</caption>
+          <thead>
+            <tr><th scope="col">Expected result</th><th scope="col">Files</th><th scope="col">Matches / runs</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Reject incorrect submissions</th><td>[[WRONG]]</td><td>[[WRONG_OK]] / [[WRONG_RUNS]]</td></tr>
+            <tr><th scope="row">Accept correct alternatives</th><td>[[ALT]]</td><td>[[ALT_OK]] / [[ALT_RUNS]]</td></tr>
+            <tr><th scope="row">Accept reference solutions</th><td>[[REF]]</td><td>[[REF_OK]] / [[REF_RUNS]]</td></tr>
+          </tbody>
+        </table>
+        <p>The release tested each file [[SEEDS]] times. Incorrect submissions include the unchanged starters. [[RECEIPTS]] of [[RUNS]] receipts matched the required format.</p>
+        <p>These results describe the release graders, not coding agents or checks added since the release.</p>
+        <p><a href="[[BLOB]]qa/reports/release-report.json">View the v[[VERSION]] release report</a></p>
+      </div>
+    </section>
+
+    <section class="split" aria-labelledby="run">
+      <div>
+        <h2 id="run">Quickstart</h2>
+        <p>Install Git, Docker and <a href="https://github.com/harbor-framework/harbor">Harbor</a>, the task runner. Run the file replacement task with <code>oracle</code>, the included reference solution.</p>
+        <p>Replace <code>oracle</code> with <code>nop</code> to grade the unchanged starter instead. The tasks request no network access. The <a href="[[BLOB]]qa/reports/harbor-e2e.json">recorded Harbor trials</a> used copies with public networking because the host could not enforce that setting.</p>
+      </div>
+      <div class="terminal">
+        <div class="bar">Shell <button type="button" hidden aria-live="polite">Copy commands</button></div>
+        <pre tabindex="0" role="region" aria-label="Quickstart commands"><code><span>git clone [[REPO]]</span>
+<span>cd deltaos-gym</span>
+<span>harbor run -p tasks/vfs-crash-atomicity -a oracle</span></code></pre>
+      </div>
+    </section>
+
+    <div class="links split" id="docs">
+      <section aria-labelledby="documentation">
+        <h2 id="documentation">Documentation</h2>
+        <ul>
+          <li><a href="[[BLOB]]README.md">Project overview and local setup <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]docs/design.md">Task design <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]docs/evidence.md">Evidence and receipts <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]docs/grader-threat-model.md">What the graders guard against <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]docs/research-program.md">Research program <span class="arrow" aria-hidden="true">↗</span></a></li>
+        </ul>
+      </section>
+      <section aria-labelledby="reports">
+        <h2 id="reports">Reports</h2>
+        <ul>
+          <li><a href="[[BLOB]]qa/reports/release-report.json">Release on Linux [[KERNEL]] <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]qa/reports/release-report-linux-7.0.json">Release on Linux [[OTHER_KERNEL]] <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]qa/reports/harbor-e2e.json">Harbor [[HARBOR_VERSION]] trials <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]qa/reports/kernel-demo-egress.json">Network policy tests in Linux <span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="[[BLOB]]qa/reports/v05-escape-matrix.json">Mistakes the original graders missed <span class="arrow" aria-hidden="true">↗</span></a></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <span>DeltaOS Gym v[[VERSION]] · Yossi Eliaz · <a href="[[BLOB]]LICENSE">MIT license</a></span>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+  <script>
+    if (navigator.clipboard) {
+      const copy = document.querySelector('.terminal button');
+      copy.hidden = false;
+      let timer;
+      copy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(document.querySelector('pre code').textContent);
+          copy.textContent = 'Copied';
+        } catch {
+          copy.textContent = 'Select and copy manually';
+        }
+        clearTimeout(timer);
+        timer = setTimeout(() => { copy.textContent = 'Copy commands'; }, 2500);
+      });
+    }
+  </script>
+</body>
+</html>

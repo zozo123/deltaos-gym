@@ -1,3 +1,3 @@
-#!/bin/sh
-set -eu
-cp /solution/policy.c /workspace/policy.c
+#!/bin/bash
+set -euo pipefail
+cp -- "/solution/policy.c" "/workspace/policy.c"

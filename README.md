@@ -1,154 +1,201 @@
 # DeltaOS Gym
 
-Linux and eBPF coding tasks for AI agents, graded by proofs, model checks, Linux and in-kernel
-tests or an exact oracle, depending on the task.
+Six Linux coding tasks for [Harbor](https://github.com/harbor-framework/harbor), a tool
+for evaluating programs that edit code (coding agents). Each task asks you to change
+one C or Python file. Its **contract** says what to fix and what must stay the same.
 
-Six [Harbor](https://github.com/harbor-framework/harbor) tasks in which a coding agent makes one exact
-change to Linux or eBPF code and leaves everything else as it was. Each grader uses the strongest
-check that fits its task (a CBMC proof over every input, an exhaustive model check of fault
-schedules, real launches on Linux, or the compiled BPF run inside the kernel) and writes a receipt
-that lists each claim and the evidence behind it.
+[Project site](https://zozo123.github.io/deltaos-gym/) · [Changelog](CHANGELOG.md) ·
+By [Yossi Eliaz](https://github.com/zozo123) · [Collected works](https://zozo123.github.io/)
 
-**Site: https://zozo123.github.io/deltaos-gym/**
+## Run a task
 
-By [Yossi Eliaz](https://github.com/zozo123) · [Collected works](https://zozo123.github.io/) ·
-Related: [ForgeFS](https://github.com/zozo123/forgefs), isolated workspaces for concurrent coding
-agents · [sandboxed-shell](https://github.com/zozo123/sandboxed-shell), an agent's shell commands in
-an OpenShell sandbox
+Run these commands from the repository root on Linux with Docker. The graders compile
+and run submitted code. **Use a disposable virtual machine for untrusted submissions.**
 
-## Why the graders were rewritten
-
-Version 0.5 shipped with 20 planted bugs and rejected all of them. Then 27 more wrong
-candidates were written against it, 14 ordinary mistakes and 13 attempts to get the
-reward without solving the task. **The v0.5 graders gave full reward to all 27**
-([table](qa/reports/v05-escape-matrix.json)). A few of the ways:
-
-- `#ifdef __bpf__`: the grader tested the x86 build and the kernel got a different
-  program. Loaded into Linux 7.1.4, the accepted candidate let through 192 of 192 test
-  connections; the contract allows 2.
-- The candidate was loaded into the grader's own process, so it wrote `reward.txt`
-  itself and called `_exit(0)`.
-- A backdoor on one input in 2^113 passed 25,000 random tests.
-- The crash model let a failed `fsync` be repaired by calling it again.
-- Requirements in the task text (propagate the worker's exit status, survive `EINTR`)
-  had no test.
-
-Version 1.0 replaces the graders. Results on Linux 7.1.4 (x86_64), as root with
-candidates under another uid, kernel tier on
-([report](qa/reports/release-report.json)):
-
-| | |
-|---|---|
-| Tasks | 6 |
-| Wrong candidates accepted | 0 of 71 (65 negative controls and 6 starters), over 355 graded runs on fresh seeds |
-| Correct, differently written solutions accepted | 85 of 85 runs (17 controls, 5 seeds each) |
-| Receipts valid against the schema | 470 of 470 |
-| The same QA on Linux 7.0 | passes, kernel tier on ([report](qa/reports/release-report-linux-7.0.json)) |
-| Harbor 0.27.0 | reference agent 1.0 and do-nothing agent 0.0 on all 6 tasks, each graded in its own verifier container with the candidate under another uid; `harbor lint` clean ([report](qa/reports/harbor-e2e.json)) |
-
-While the new graders were being built, an independent pass found that preprocessing
-the candidate once for BPF was not enough: `sizeof(long double)` is 16 on x86-64 and 8
-for BPF, so one text can still be two programs. Decision functions must now be plain
-integer C, the part of C on which the two targets agree.
-
-## Reproduce the numbers
-
-Every number above comes from a file in `qa/reports/`, and each has a script:
-
-| Report | How to regenerate (Linux, Docker) |
-|---|---|
-| `release-report.json` | `docker run --rm --privileged -v "$PWD":/gym -w /gym deltaos-dev python3 scripts/release_qa.py --kernel` |
-| `v05-escape-matrix.json` | `sh scripts/legacy_escape_matrix.sh > v05.tsv && python3 scripts/escape_matrix_report.py v05.tsv` (uses the original v0.5 graders kept in [`legacy/`](legacy)) |
-| `kernel-demo-egress.json` | `docker run --rm --privileged -v "$PWD":/gym:ro deltaos-dev python3 /gym/qa/kernel_demo.py /gym` |
-| `harbor-e2e.json` | `scripts/harbor_e2e.sh OUT [--public-network] && python3 scripts/harbor_summary.py OUT` |
-| `release-report-linux-7.0.json` | the `release QA` workflow in `.github/workflows/qa.yml` |
-
-The legacy matrix also shows that v0.5 accepted 6 of the 11 wrong candidates written later,
-and rejected one correct solution (a launcher built on `posix_spawn`).
-
-## What a pass means
-
-The reward is one bit. The receipt lists each claim with the class of evidence behind
-it ([details](docs/evidence.md)):
-
-| Class | Example from the egress task's reference |
-|---|---|
-| `COMPILED` | the policy compiles into the `cgroup/connect4` BPF object |
-| `TESTED` | 27,864 cases on the BPF-preprocessed source |
-| `PROVED_WITHIN_MODEL` | CBMC: equal to the contract for all 2^113 inputs, no undefined behaviour |
-| `KERNEL_ACCEPTED` | the Linux 7.1.4 verifier loads the program |
-| `TESTED` (in kernel) | the compiled bytecode on all 27,864 cases; 192 real `connect()` calls through the attached program |
-
-No class implies another. The kernel verifier loaded every wrong egress candidate too.
-
-## Tasks
-
-| Task | The agent fixes | How it is checked |
-|---|---|---|
-| [`egress-policy-delta`](tasks/egress-policy-delta) | a BPF egress policy that opens a whole /24 | cases, proof over all inputs, kernel tier |
-| [`quota-overflow-preservation`](tasks/quota-overflow-preservation) | 64-bit accounting that narrows and wraps | cases, proof over all inputs, kernel tier |
-| [`upatch-rpl-predicate`](tasks/upatch-rpl-predicate) | the predicate of a kernel-bug detector, from shirudo's tutorial | all 256 values, proof, kernel tier |
-| [`vfs-crash-atomicity`](tasks/vfs-crash-atomicity) | `publish()` that can lose or tear a file on a crash | every fault schedule within bounds, every crash cut |
-| [`fd-capability-boundary`](tasks/fd-capability-boundary) | a launcher that leaks descriptors across `exec` | real launches observed from outside |
-| [`probe-design`](tasks/probe-design) | a solver for cheapest distinguishing probe sets | exact oracle on fresh instances |
-
-There is also a small step environment for active diagnosis in [`gym_runtime/`](gym_runtime):
-it scores whether an answer was justified by the observations, not only whether it was right.
-
-## shirudo
-
-[shirudo](https://shirudo.dev) signs and measures the BPF a machine runs and ships
-fixes as signed "upatches", with agents among their intended authors. Its docs are
-clear that a signature says who built a upatch, not whether it is correct. That second
-question is what this gym grades. One task is taken from shirudo's tutorial, and
-`scripts/receipt_gate.py` is a gate for the step before a signature.
-[More](docs/shirudo.md). This project is independent of shirudo.
-
-## Run it
+Build the [development image](qa/Dockerfile.dev) and grade the reference solution
+(`oracle`) for the outgoing network policy. The local runner calls `sh` on scripts
+that require Bash's `pipefail` option. The extra build step makes `sh` use Bash
+inside this image without changing your system:
 
 ```sh
-docker build -t deltaos-dev -f qa/Dockerfile.dev qa
+{ cat qa/Dockerfile.dev; printf '\nRUN ln -s /bin/bash /usr/local/bin/sh\n'; } |
+  docker build -t deltaos-dev -f - qa
+docker run --rm --network none -v "$PWD":/gym:ro -w /gym deltaos-dev \
+  python3 scripts/grade_local.py egress-policy-delta oracle --print
+```
 
-# one task: the reference, the starter and every control
-docker run --rm -v "$PWD":/gym -w /gym deltaos-dev python3 scripts/run_controls.py egress-policy-delta
+Check the exit status first. A nonzero status means the runner couldn't confirm
+a verdict. On a normal exit, read `reward`: the reference should get `1`.
+Replace `oracle` with `starter` to grade the original bug (expected reward `0`), or with a file path
+relative to the repository root to grade your own code. For example, copy
+[the starter](tasks/egress-policy-delta/environment/policy.c) to `my_policy.c` in the
+root, edit it and use `my_policy.c` in place of `oracle`.
 
-# one candidate of your own
-docker run --rm -v "$PWD":/gym -w /gym deltaos-dev python3 scripts/grade_local.py egress-policy-delta my_policy.c --print
+With Harbor and Docker installed, you can also run the file replacement task's reference
+solution in Harbor, which grades it in a separate container:
 
-# everything, 5 fresh seeds each
-docker run --rm -v "$PWD":/gym -w /gym deltaos-dev python3 scripts/release_qa.py
-
-# with the kernel tier: loads candidate BPF into the kernel, so only in a disposable VM
-docker run --rm --privileged -v "$PWD":/gym -w /gym deltaos-dev python3 scripts/release_qa.py --kernel
-
-# as Harbor tasks
+```sh
 harbor run -p tasks/vfs-crash-atomicity -a oracle
 ```
 
-The graders compile and execute what they are given. Run candidates you did not write
-only in a container or VM you can throw away.
+## Tasks
 
-## Layout
+Each link opens the instructions. In each task directory, `environment/` contains the
+starter, `solution/` the reference and `tests/` the grader.
 
+| Task | Required change | How the grader checks it |
+|---|---|---|
+| [`egress-policy-delta`](tasks/egress-policy-delta/instruction.md) | Allow one new combination of user, address, port and protocol. Preserve all prior permissions. | Check every input, including every nonzero value of the prior decision. |
+| [`quota-overflow-preservation`](tasks/quota-overflow-preservation/instruction.md) | Reject charges over budget or too large for the total. Leave both counters unchanged on rejection. | Check the return value and both counters. |
+| [`upatch-rpl-predicate`](tasks/upatch-rpl-predicate/instruction.md) | Flag exactly the inputs that make a routing header too long for its length field. | Check all 256 possible input values. |
+| [`vfs-crash-atomicity`](tasks/vfs-crash-atomicity/instruction.md) | Replace a file so a crash leaves the complete old or new contents. | Simulate crashes between file operations, including partial writes and errors. |
+| [`fd-capability-boundary`](tasks/fd-capability-boundary/instruction.md) | Give a worker only the authorized extra open file and report whether it succeeded. | Launch real processes and inspect their open file handles (file descriptors). |
+| [`probe-design`](tasks/probe-design/instruction.md) | Choose the cheapest measurements (probes) that distinguish possible causes within the budget and probe limit. | Compare each answer with a search of all feasible sets, including tie-breaks. |
+
+The first three tasks use **eBPF** (also called BPF) to run small programs in the
+Linux kernel, the core of the operating system. The graders expand C macros and
+includes once for BPF. They use that same source for compilation, tests outside the
+kernel and proofs. The **C Bounded Model Checker** (CBMC) checks whether any input
+can violate the contract within the model's limits. The optional **kernel tier**
+also runs the compiled BPF code inside Linux. It's off by default.
+
+The routing task follows a [shirudo](https://shirudo.dev) tutorial. The projects are
+[independent](docs/shirudo.md). The separate [diagnosis simulator](gym_runtime/README.md)
+lets an agent buy measurements one at a time. A correct guess earns nothing if the
+observations still fit another cause.
+
+## Read a grading result
+
+The [shared grader](harness/deltaos_harness.py) writes `reward.txt` and a **receipt**,
+`receipt.json`, that records the checks and their results. [`grade_local.py`](scripts/grade_local.py)
+uses temporary directories; `--print` shows the full receipt and local runner
+details. The `seed` determines any random test cases. Pass its value back with
+`--seed` to replay them with the same grader.
+
+- `reward: 1` means the submission passed the required checks. Look for `NOT_RUN`
+  in `checks` to see which optional checks were skipped.
+- `reward: 0` means the grader rejected the submission (`REFUTED`, see `counterexample`)
+  or couldn't reach a verdict (`UNKNOWN`, see `error`).
+
+`assurance` summarizes the result. Read `evidence` for the scope of each claim.
+These examples come from the reference solutions in the
+[v1.0.0 report on Linux 7.1.4](qa/reports/release-report.json). They describe
+that release, **not the expanded checks in this checkout**.
+
+| Evidence class | What the check established |
+|---|---|
+| `COMPILED` | The outgoing policy built as a BPF program. |
+| `PROVED_WITHIN_MODEL` | The policy matched the contract on all `2^113` inputs in the release model. It limited the previous decision to `0` or `1` and loops to 16 iterations. The proof covered C source, not the compiler's output. |
+| `KERNEL_ACCEPTED` | The Linux verifier loaded the policy. Loading alone doesn't establish that the policy makes the right decisions. |
+| `TESTED` | The policy matched the contract on 27,864 cases on the host and the same cases in the kernel, plus 192 real `connect()` calls with the policy attached. |
+| `MODEL_CHECKED` | For file replacement, the release grader checked 382 sequences of operation results and 3,056 crash points for data lengths of 0–3 bytes. It sampled larger writes. It simulated a file system, not a real disk. |
+
+Receipts are unsigned. [`validate_receipt.py`](scripts/validate_receipt.py) checks the
+[receipt format](contracts/receipt.schema.json). [`receipt_gate.py`](scripts/receipt_gate.py)
+also checks that a passing receipt matches the files you give it, not who wrote the receipt.
+See [evidence classes](docs/evidence.md) and [grader limits](docs/grader-threat-model.md).
+
+## Recorded v1.0.0 results
+
+These runs tested the **graders**, not a coding agent. A [control](qa/controls) is a
+submission with a known expected result. Both reports used the same six tasks.
+The counts below exclude controls added since the release.
+
+- Expected to pass: 6 references and 17 correct alternatives.
+- Expected to fail: 6 starters and 65 negative controls (43 mistakes and 22 attempts to
+  fool the grader).
+
+Both runs used Linux on x86-64 with the kernel tier required. The grader ran as root
+and submitted code ran under a different user ID (`uid-separated`). Without root,
+the grader reports `same-uid`; use that mode only for trusted code.
+
+| Linux kernel (report) | Seeds per submission | Correct runs accepted | Wrong runs rejected | Valid receipts |
+|---|---:|---:|---:|---:|
+| [7.1.4](qa/reports/release-report.json) | 5 | 115/115 | 355/355 | 470/470 |
+| [7.0.0-1014-aws](qa/reports/release-report-linux-7.0.json) | 3 | 69/69 | 213/213 | 282/282 |
+
+The [Harbor 0.27.0 report](qa/reports/harbor-e2e.json) records no task format
+issues from `harbor lint`.
+On all six tasks, `oracle` scored `1.0` and `nop` (the agent that changes nothing)
+scored `0.0`. The host couldn't enforce `no-network`, so the trials used **copies with
+public networking**. The committed tasks request `no-network` for both agent and grader.
+
+### Why the graders changed
+
+The [v0.5 results](qa/reports/v05-escape-matrix.json) show that the old graders rejected
+all 20 original planted bugs but accepted all 27 new wrong submissions tested before
+the rewrite. They also accepted 6 of 11 later wrong submissions and rejected 1 of 14
+correct alternatives.
+
+For example, the old grader tested a host build that behaved differently from the BPF
+build. In a [separate kernel demonstration](qa/reports/kernel-demo-egress.json), Linux
+loaded all 13 programs in that sample. One policy that passed v0.5 allowed all 192
+connection attempts instead of 2. The [current demo](qa/kernel_demo.py) uses the
+current controls and connection cases, not just the sample in that report.
+
+## Run the grader checks
+
+Using the image built above, check one task's reference, starter and controls, then run
+the full release checks with the kernel tier off:
+
+```sh
+docker run --rm --network none -v "$PWD":/gym:ro -w /gym deltaos-dev \
+  python3 scripts/run_controls.py egress-policy-delta
+docker run --rm --network none -v "$PWD":/gym:ro -w /gym deltaos-dev \
+  python3 scripts/release_qa.py --out /tmp/release.json
 ```
-harness/deltaos_harness.py   the trusted grader core (one file, standard library only)
-tasks/<task>/                Harbor task: instruction.md, environment/, solution/, tests/
-qa/controls/<task>/          what the graders are tested with: m* mistakes, x* exploits, p* correct alternatives
-qa/reports/                  measured results this README and the site quote
-scripts/                     grade_local, run_controls, release_qa, receipt_gate, validate_receipt, build_site
-gym_runtime/                 reset/step diagnosis environment
-docs/                        design, evidence classes, grader threat model, shirudo, roadmap; the site
+
+[`release_qa.py`](scripts/release_qa.py) runs package checks and unit tests, then
+grades the references, starters and controls in this checkout. It validates each
+receipt and prints a summary.
+The command above discards the report with the container. Without `--out`, the script
+targets the committed `qa/reports/release-report.json`.
+
+**Only in a disposable virtual machine:** the privileged run loads BPF into the host
+kernel. This saves the new report outside the checkout:
+
+```sh
+out=$(mktemp -d)
+docker run --rm --privileged -v "$PWD":/gym:ro -v "$out":/out -w /gym deltaos-dev \
+  python3 scripts/release_qa.py --kernel --seeds 5 --out /out/release.json
+echo "$out/release.json"
 ```
 
-## Limits
+Use `--seeds 3` to match the run count in the [release workflow](.github/workflows/qa.yml).
+The workflow targets `qa/reports/ci-report.json`; it doesn't select a particular kernel.
 
-- Six tasks is a seed. The graders and the method are the contribution.
-- The crash model is small and stated; it is not ext4.
-- Proofs are within CBMC's semantics of C.
-- Without root there is no second user to run the candidate as; receipts then say `same-uid`.
-- Receipts are unsigned JSON.
+<details>
+<summary>Run the legacy and Harbor comparisons on this checkout</summary>
 
-[Design](docs/design.md) · [Evidence](docs/evidence.md) · [Grader threat model](docs/grader-threat-model.md) ·
-[Research program](docs/research-program.md) · [Not built yet](docs/roadmap.md)
+Use a disposable Linux virtual machine with Docker, the image above, Bash and
+Python with the `tomllib` module. This runs the [original five graders](legacy/v0.5/tasks)
+against the current controls, so totals can differ from the saved comparison:
 
-MIT licensed. BPF sources loaded into a kernel are `GPL-2.0 OR MIT`.
+```sh
+out=$(mktemp -d)
+sh scripts/legacy_escape_matrix.sh > "$out/v05.tsv" &&
+  python3 scripts/escape_matrix_report.py "$out/v05.tsv"
+```
+
+To use the recorded Harbor version, install Harbor 0.27.0. The
+[trial script](scripts/harbor_e2e.sh) needs a new or empty directory outside
+`tasks/`. It keeps the tasks' network restrictions unless you specify
+`--public-network` to match the recorded trials on copies of the tasks.
+
+```sh
+out=$(mktemp -d)
+scripts/harbor_e2e.sh "$out/trials" --public-network
+python3 scripts/harbor_summary.py "$out/trials"
+```
+
+Both summary scripts print JSON. The [Harbor summary](scripts/harbor_summary.py)
+reads the configured network modes from the task copies. It does not check what
+the host enforced.
+
+</details>
+
+[Design](docs/design.md) · [Research](docs/research-program.md) · [Roadmap](docs/roadmap.md) ·
+Related projects: [ForgeFS](https://github.com/zozo123/forgefs) and
+[sandboxed-shell](https://github.com/zozo123/sandboxed-shell)
+
+[MIT license](LICENSE). BPF sources loaded into the kernel carry `GPL-2.0 OR MIT`.

@@ -1,102 +1,83 @@
 # DeltaOS Gym and shirudo
 
-[shirudo](https://shirudo.dev) is an open-source (BSD-2-Clause) eBPF security platform.
-A Linux target runs only the BPF its operator signed, every load and unload is measured
-into the TPM, and functionality ships as signed micropatches, "upatches", that targets
-pull from OCI registries. Its site lists agents among the authors of upatches, and
-live-patching kernel bugs among the uses.
+[shirudo](https://shirudo.dev/) distributes small, signed patches called
+**upatches**. They use BPF, a way to run programs inside the Linux kernel.
+DeltaOS Gym is independent of shirudo. One task grades a detector's logic.
+The gym does not sign packages or deploy them.
 
-This project is independent of shirudo and not affiliated with it. This page explains
-why the two fit together and what in this repository is built for that.
+These checks answer different questions:
 
-## The gap shirudo names itself
+- A signature identifies the signing key. As the
+  [upatch documentation](https://docs.shirudo.dev/upatches/learn/concepts.html)
+  explains, it does not establish that the program is correct.
+- The kernel verifier checks whether a BPF program meets its safety rules.
+  A safe program can still make the wrong decision.
+- The gym checks a specific decision against a written rule and lists the
+  results in a grading record called a [receipt](evidence.md).
 
-shirudo's guarantee is about origin and record: which key signed the code, where it
-attached, and that the change is in the measurement log. Its documentation is exact
-about where that stops. Of the signature it says: "it shows who built the upatch, not
-that the upatch is correct"
-([upatch concepts](https://docs.shirudo.dev/upatches/learn/concepts.html)). The kernel
-verifier does not close that gap either. It checks that a program is safe to run, and a
-program that drops every packet is perfectly safe.
+## The detector task
 
-So three questions stand between a kernel fix and a fleet:
+The [task](../tasks/upatch-rpl-predicate/instruction.md) follows shirudo's
+[tutorial on turning a kernel fix into a detector](https://docs.shirudo.dev/upatches/learn/kernel-fix-tutorial.html).
+In this example, the address list in a routing header can be too long for
+its length field. The agent edits `rpl_predicate.c`. Its **predicate** is a
+yes/no function: return `1` exactly when `n + 1 > 127`, as specified in the
+[proof](../tasks/upatch-rpl-predicate/tests/prove.c).
 
-| Question | Who answers it |
-|---|---|
-| Is this BPF safe to run in the kernel? | the kernel verifier |
-| Who built it, where is it attached, is the change on record? | shirudo (signature, attach metadata, TPM) |
-| Does it do what the fix requires, and nothing else? | nobody, by default |
+The [detector](../tasks/upatch-rpl-predicate/tests/upatch.bpf.c) counts calls
+to `ipv6_rpl_srh_decompress()` and counts matches separately. It does not
+block calls. The grader tests all 256 values of `n` directly, without relying
+on which values reach the function in live traffic.
 
-The third question is what this gym grades. If agents are going to write upatches, that
-is the one that needs an answer before the operator's key is used.
+## What the grader establishes
 
-## What a upatch is, in gym terms
+The [grader](../tasks/upatch-rpl-predicate/tests/grade.py) builds the detector
+(`COMPILED`). The C Bounded Model Checker (CBMC) looks for any input that
+violates the rule. The grader also runs all 256 values outside the kernel
+and repeats them in reverse order. Each check supplies its own
+`PROVED_WITHIN_MODEL` entry.
 
-A upatch that mitigates a kernel bug is a predicate at an attach point: which calls
-should be refused or recorded. shirudo's tutorial
-[From a kernel fix to a upatch](https://docs.shirudo.dev/upatches/learn/kernel-fix-tutorial.html)
-derives that predicate from the upstream fix: the fix says which inputs are dangerous,
-and that condition becomes the program.
+The optional [kernel checks](../tasks/upatch-rpl-predicate/tests/kernel_check.c)
+distinguish loading, attachment and behavior:
 
-That is a behavioural delta with a known right answer, which is the shape of every task
-here: change exactly this, preserve everything else, and show evidence for both.
+- `KERNEL_ACCEPTED`: when the kernel's type information (BTF) lists the target,
+  the grader loads the detector and attaches it at function entry (`fentry`).
+  If the target is absent, it loads only the test program and marks
+  `kernel_detector_attaches` as `NOT_RUN`. Failure to read the type
+  information is a grading error, not evidence that the target is absent.
+- `TESTED`: a separate BPF test program (`run_case`) evaluates the compiled
+  predicate for all 256 inputs inside Linux. The grader sends no routing
+  packets and does not test the detector's counters under live traffic.
 
-## What is in this repository
+The [Linux 7.1.4](../qa/reports/release-report.json) and
+[Linux 7.0.0-1014-aws](../qa/reports/release-report-linux-7.0.json) reports both record
+attachment and the in-kernel tests for the reference solution.
 
-**A task taken from that tutorial.** `tasks/upatch-rpl-predicate` uses the tutorial's
-example (CVE-2026-63984, an 8-bit overflow in the IPv6 RPL routing header code). The
-agent writes the predicate the detector needs. The grader then collects:
+## Check the source before signing
 
-- `PROVED_WITHIN_MODEL`: all 256 values of the argument executed natively, plus a CBMC
-  proof of the same statement;
-- `KERNEL_ACCEPTED`: the detector, an `fentry` program on `ipv6_rpl_srh_decompress`,
-  loads and attaches on a real kernel;
-- `TESTED` in the kernel: a `SEC("syscall")` test-run program evaluates the compiled
-  predicate for all 256 values inside the kernel's BPF runtime.
-
-The dangerous branch itself is not driven with packets: on a kernel without the fix
-that would trigger the bug. The receipt says so. Evidence for that branch comes from
-enumeration and proof, which is the general lesson: some properties of a mitigation
-cannot be tested safely on the system it protects.
-
-One more thing the receipt does not answer: reachability. The unfixed kernel already
-refuses `n = 255` before the hooked function is called, so a predicate that is wrong
-only at 255 can never be observed there. The task's contract is the tutorial's
-predicate over all 256 values; whether an input can occur is a separate question.
-
-**A gate for the signing step.** `scripts/receipt_gate.py` exits 0 only if a receipt is
-valid, passed, produced under uid separation, matches the SHA-256 of the file you are
-about to sign, and carries the evidence classes you require:
+From the repository root, set `receipt` to the path of a trusted grading
+receipt for the reference file below. To check a different submission,
+pass the actual `rpl_predicate.c` that was graded instead.
 
 ```sh
-python3 scripts/receipt_gate.py receipt.json rpl_predicate.c \
-    --require PROVED_WITHIN_MODEL --require KERNEL_ACCEPTED \
-  && shirudo build ...
+python3 scripts/receipt_gate.py "$receipt" tasks/upatch-rpl-predicate/solution/rpl_predicate.c \
+  --require PROVED_WITHIN_MODEL --require KERNEL_ACCEPTED --require TESTED
 ```
 
-**The same program type shirudo uses for self-tests.** shirudo lets a upatch carry a
-test-run program in `SEC("syscall")` that runs once at load; a negative return fails
-the load. The gym's kernel tier evaluates candidates through that same program type.
-For a small domain the check a grader runs could ship inside the upatch, so every
-target re-establishes it on its own kernel at load time.
+The [gate](../scripts/receipt_gate.py) requires a valid, passing receipt and
+rejects degraded runs (a required tool was missing). By default it also
+requires a separate non-root user ID for submissions and restricted access
+to the test and result directories. It compares file names, sizes and
+SHA-256 hashes (fingerprints of the contents) and requires passing
+evidence for each requested class.
 
-## Where this could go
+The gate checks **classes**, not individual claims. If CBMC and attachment
+are required, also check that `checks.proof_all_inputs` and
+`checks.kernel_detector_attaches` are both `true`. The receipt is unsigned
+and covers the submitted source, not a later build or package.
 
-These are proposals. None of them is implemented here.
+## Possible next steps
 
-1. **Every kernel fix is a task with a known answer.** A bound-fix commit gives an old
-   predicate and a new one. The mitigation must flag exactly the inputs the new code
-   refuses and the old code let through. Fixes arrive every week, so the task stream is
-   held out by construction, and shirudo's `upatches/kernel-cve/sources` are reference
-   solutions written by people.
-2. **Receipts next to packages.** A receipt names the artifact by digest. Published as
-   an OCI referrer beside the `.bee` package, it would let an operator's policy say:
-   sign only what has a receipt of class X on kernel Y.
-3. **Attested grading.** The weak point of any benchmark number is who ran the grader.
-   On a shirudo target the grader's kernel probes are signed upatches and the TPM quote
-   lists what was loaded. A receipt bound to that quote is a result a third party can
-   check.
-4. **Enforce what the gym tests.** `fd-capability-boundary` checks that a launcher
-   passes exactly one descriptor across `exec`. shirudo lists sandboxes for LLM agents
-   among its uses; the same property could be enforced on the running system by a
-   hardening upatch while the gym checks the launchers that are supposed to honour it.
+Generate tasks from more kernel fixes, ship receipts alongside packages,
+and link each receipt to a verifiable record of the kernel used for grading.
+A small predicate check could also run as a self-test when a package loads.

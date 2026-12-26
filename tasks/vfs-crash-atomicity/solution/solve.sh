@@ -1,3 +1,3 @@
-#!/bin/sh
-set -eu
-cp /solution/publisher.c /workspace/publisher.c
+#!/bin/bash
+set -euo pipefail
+cp -- "/solution/publisher.c" "/workspace/publisher.c"

@@ -10,7 +10,7 @@
  * the grader keeps the file-system model and decides from the calls it answered. */
 #define _GNU_SOURCE
 #include <errno.h>
-#include <signal.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,25 +31,42 @@ static void put(const void *data, size_t n) {
     }
 }
 
-static int get_line(char *line, size_t size) {
+/* Read exactly one bounded, canonical decimal frame. EOF is clean only
+ * between runs, not after a partial prefix or while awaiting a reply. */
+static int get_number(const char *prefix, long low, long high, long *result) {
+    char line[64], canonical[64], *end;
     size_t used = 0;
-    while (used + 1 < size) {
+    for (;;) {
         char c;
         ssize_t r = read(0, &c, 1);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return used ? -1 : 0;
+        if (r == 0) return used ? -1 : 0;
+        if (r < 0 || c == '\0') return -1;
         if (c == '\n') break;
+        if (used + 1 >= sizeof line) return -1;
         line[used++] = c;
     }
     line[used] = 0;
+    size_t off = strlen(prefix);
+    if (used <= off || memcmp(line, prefix, off) != 0) return -1;
+    errno = 0;
+    long value = strtol(line + off, &end, 10);
+    if (errno || end != line + used || value < low || value > high) return -1;
+    if (snprintf(canonical, sizeof canonical, "%s%ld", prefix, value) != (int)used ||
+        strcmp(line, canonical) != 0) return -1;
+    *result = value;
     return 1;
 }
 
+static long reply(long high) {
+    long value;
+    if (get_number("", INT_MIN, high, &value) != 1) _exit(4);
+    return value;
+}
+
 static long call(const char *request) {
-    char line[64];
     put(request, strlen(request));
-    if (get_line(line, sizeof line) != 1) _exit(4);
-    return strtol(line, NULL, 10);
+    return reply(0);
 }
 
 static int op_create(void *ctx) { (void)ctx; return (int)call("C\n"); }
@@ -60,13 +77,13 @@ static int op_close(void *ctx) { (void)ctx; return (int)call("X\n"); }
 static int op_remove(void *ctx) { (void)ctx; return (int)call("U\n"); }
 
 static long op_write(void *ctx, const unsigned char *data, size_t n) {
-    char head[48], line[64];
+    char head[48];
     (void)ctx;
     snprintf(head, sizeof head, "W %zu\n", n);
     put(head, strlen(head));
-    put(data, n > MAX_SENT ? MAX_SENT : n);
-    if (get_line(line, sizeof line) != 1) _exit(4);
-    return strtol(line, NULL, 10);
+    if (n > MAX_SENT) _exit(4);  /* grader rejects the header, never truncate */
+    put(data, n);
+    return reply((long)n);
 }
 
 int main(void) {
@@ -77,10 +94,11 @@ int main(void) {
     };
     char line[64];
     for (;;) {
-        size_t length = 0;
-        int got = get_line(line, sizeof line);
+        long count;
+        int got = get_number("R ", 0, MAX_SENT, &count);
         if (got == 0) return 0;
-        if (got < 0 || sscanf(line, "R %zu", &length) != 1 || length > MAX_SENT) return 5;
+        if (got < 0) return 5;
+        size_t length = (size_t)count;
         unsigned char *payload = malloc(length ? length : 1);
         if (!payload) return 6;
         for (size_t have = 0; have < length;) {
@@ -97,8 +115,12 @@ int main(void) {
             put(line, strlen(line));
             _exit(0);
         }
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        int status;
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited != pid) return 9;
         snprintf(line, sizeof line, "P %d\n", status);
         put(line, strlen(line));
         free(payload);

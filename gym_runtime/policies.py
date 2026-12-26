@@ -1,9 +1,9 @@
 """Baseline policies for the diagnosis environment."""
 from __future__ import annotations
 
-import random
+from collections import Counter
 
-from .scenarios import consistent_hypotheses, informative_probes
+from .scenarios import consistent_hypotheses, distinct_reading_sets, seeded_random
 
 
 class GuessPolicy:
@@ -11,7 +11,7 @@ class GuessPolicy:
     name = "guess"
 
     def __init__(self, seed: int = 0):
-        self.rng = random.Random(seed)
+        self.rng = seeded_random(seed)
 
     def act(self, observation: dict) -> dict:
         return {"type": "answer", "hypothesis": self.rng.choice(observation["hypotheses"])}
@@ -40,16 +40,20 @@ class CarefulPolicy:
         fits = consistent_hypotheses(case, observation["history"])
         if len(fits) == 1:
             return {"type": "answer", "hypothesis": fits[0]}
-        useful = informative_probes(case, fits, observation["remaining_budget"])
-        if not useful:
+        # A cheap probe with overlapping readings can stay informative forever.
+        # Try other useful probes before repeating it.
+        uses = Counter(item["probe"] for item in observation["history"])
+        choices = []
+        for probe in case["probes"]:
+            if probe["cost"] > observation["remaining_budget"]:
+                continue
+            distinct = distinct_reading_sets(probe, fits)
+            if distinct > 1:
+                name = probe["name"]
+                choices.append((uses[name], -distinct, probe["cost"], name))
+        if not choices:
             return {"type": "abstain"}
-        probes = {p["name"]: p for p in case["probes"]}
-
-        def score(name):
-            readings = probes[name]["readings"]
-            distinct = len({frozenset(map(repr, readings[h])) for h in fits})
-            return (-distinct, probes[name]["cost"], name)
-        return {"type": "observe", "name": min(useful, key=score)}
+        return {"type": "observe", "name": min(choices)[-1]}
 
 
 POLICIES = [GuessPolicy, OneProbePolicy, CarefulPolicy]

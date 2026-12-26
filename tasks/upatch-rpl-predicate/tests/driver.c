@@ -1,13 +1,17 @@
-/* Protocol glue only: the candidate's answer for every value of n, in order. */
-#include <stdint.h>
+/* Return the raw 32-bit answers, in input order and native byte order. */
+#include <limits.h>
 #include <stdio.h>
-
-int rpl_fix_rejects(unsigned char n);
+#include "rpl.h"
 
 int main(void) {
-    for (unsigned n = 0; n < 256; n++) {
-        int32_t out = rpl_fix_rejects((unsigned char)n);
-        if (fwrite(&out, sizeof out, 1, stdout) != 1) return 2;
+    int answers[UCHAR_MAX + 1];
+    for (int n = 0; n <= UCHAR_MAX; ++n) {
+        answers[n] = rpl_fix_rejects((unsigned char)n);
     }
+    /* Check for answers that depend on call history in the same process. */
+    for (int n = UCHAR_MAX; n >= 0; --n) {
+        if (rpl_fix_rejects((unsigned char)n) != answers[n]) return 3;
+    }
+    if (fwrite(answers, sizeof answers, 1, stdout) != 1) return 2;
     return fflush(stdout) ? 2 : 0;
 }

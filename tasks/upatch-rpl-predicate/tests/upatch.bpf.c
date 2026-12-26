@@ -5,10 +5,13 @@
  *                 `activity` and the calls the fix rejects in `hits`
  *   run_case      a test-run program: the kernel evaluates the compiled predicate
  *                 for the n passed in its context */
+/* Check the signature before either call. Do not expose the preprocessed
+ * predicate to any macros from the kernel or libbpf headers. */
+#include "rpl.h"
+#include "candidate.i"
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
-#include "candidate.i"
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -33,17 +36,14 @@ static __always_inline void bump(void *map) {
 SEC("fentry/ipv6_rpl_srh_decompress")
 int BPF_PROG(rpl_detector, void *outhdr, const void *inhdr, const void *daddr, unsigned char n) {
     bump(&activity);
-    if (rpl_fix_rejects(n)) bump(&hits);
+    if (rpl_fix_rejects(n) == 1) bump(&hits);
     return 0;
 }
 
-struct rpl_case {
-    __u32 n;
-    __s32 out;
-};
-
 SEC("syscall")
 int run_case(struct rpl_case *c) {
+    if (c->n > 255U) return 1;
+    /* Keep the raw int so that a non-boolean answer is visible to the grader. */
     c->out = rpl_fix_rejects((unsigned char)c->n);
     return 0;
 }

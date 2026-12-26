@@ -1,4 +1,4 @@
-"""Trusted reference solution using exact combinatorial optimization."""
+"""Honest mistake: compares only the first reading for each cause."""
 from itertools import combinations
 
 def select_probes(case):

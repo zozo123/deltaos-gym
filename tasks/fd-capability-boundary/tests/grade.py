@@ -8,16 +8,18 @@ Three identities when the grader runs as root:
 
 Only by really exec'ing the worker can anything appear in the receipts directory, which
 belongs to the observer uid. The worker writes down the descriptor table it got and
-what it read from descriptor 3. The caller's own table is read from /proc before and
-after the call. The candidate's process is never asked whether it did the right thing.
+what it read from descriptor 3. The grader checks the caller's table before, during
+and after a successful launch. Only the return value and alarm count come from the caller.
 """
 import json
 import os
 import pathlib
 import re
+import resource
 import secrets
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -27,10 +29,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import deltaos_harness as H  # noqa: E402
 
 TASK = "deltaos/fd-capability-boundary"
-MODEL = "linux-fork-exec/2"
+MODEL = "linux-fork-exec/3"
 CONTROL_IN, CONTROL_OUT = 1020, 1021
 NOFILE = 1024
 READ_BYTES = 32
+CALL_TIMEOUT = 20
 
 
 class Violation(Exception):
@@ -99,38 +102,59 @@ def children(pid):
         if not entry.isdigit():
             continue
         try:
-            stat = pathlib.Path(f"/proc/{entry}/stat").read_text()
+            status = pathlib.Path(f"/proc/{entry}/stat").read_bytes()
         except OSError:
             continue
-        rest = stat[stat.rindex(")") + 2:].split()
+        rest = status[status.rindex(b")") + 2:].split()
         if int(rest[1]) == pid:
-            found.append({"pid": int(entry), "state": rest[0]})
+            found.append({"pid": int(entry), "state": rest[0].decode("ascii")})
     return found
 
 
 def parse_receipt(text):
-    out = {"fds": {}}
-    for line in text.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        key = parts[0]
-        if key == "fd":
-            target = bytes.fromhex(parts[4]).decode("utf-8", "replace") if len(parts) > 4 else ""
-            out["fds"][int(parts[1])] = {"cloexec": int(parts[2]), "target": target}
-        elif key in ("nonce", "case", "start", "ruid", "euid"):
-            out[key] = parts[1]
-        elif key == "listed":
-            out["listed"] = [int(x) for x in parts[1:4]]
-        elif key == "fd3_stat":
-            out["fd3_stat"] = [int(parts[1]), int(parts[2]), int(parts[3])]
-        elif key == "fd3_offset":
-            out["fd3_offset"] = [int(parts[1]), int(parts[2])]
-        elif key == "fd3_read":
-            out["fd3_read"] = [int(parts[1]), bytes.fromhex(parts[3]) if len(parts) > 3 else b""]
-        elif key == "end":
-            out["complete"] = True
-    return out
+    """Parse exactly one complete worker record, not a collection of optional fields."""
+    lines = iter(text.split("\n"))
+
+    def take(key, count):
+        name, *fields = next(lines).split(" ")
+        if name != key or len(fields) != count:
+            raise ValueError(key)
+        return fields
+
+    try:
+        if take("deltaos-fd-receipt", 1) != ["1"]:
+            raise ValueError("version")
+        out = {"nonce": take("nonce", 1)[0], "fds": {}}
+        for key in ("case", "start"):
+            out[key] = int(take(key, 1)[0])
+        out["pid"], out["ppid"] = map(int, take("pid", 2))
+        for key in ("ruid", "euid"):
+            out[key] = int(take(key, 1)[0])
+        error, total, listed = map(int, take("listed", 3))
+        if error or total != listed or not 0 <= listed <= 512:
+            raise Violation("incomplete_worker_descriptor_table", error=error, total=total, listed=listed)
+        for _ in range(listed):
+            number, cloexec, error, target = take("fd", 4)
+            fd = int(number)
+            if fd < 0 or fd in out["fds"] or cloexec != "0" or error != "0" or not target:
+                raise ValueError("fd")
+            out["fds"][fd] = os.fsdecode(bytes.fromhex(target))
+        error, dev, ino, mode = take("fd3_stat", 4)
+        out["fd3_stat"] = (int(error), int(dev), int(ino), int(mode, 8))
+        error, flags = take("fd3_flags", 2)
+        out["fd3_flags"] = (int(error), int(flags, 8))
+        out["fd3_offset"] = tuple(map(int, take("fd3_offset", 2)))
+        state, length, data = take("fd3_read", 3)
+        data = bytes.fromhex(data)
+        if int(length) != len(data):
+            raise ValueError("fd3_read")
+        out["fd3_read"] = (int(state), data)
+        take("end", 0)
+        if next(lines) != "" or next(lines, None) is not None:
+            raise ValueError("trailing data")
+        return out
+    except (StopIteration, ValueError) as exc:
+        raise Violation("unreadable_receipt") from exc
 
 
 class Lab:
@@ -140,6 +164,8 @@ class Lab:
         self.ctx, self.sbx = ctx, ctx.sandbox
         self.root_mode = self.sbx.separated
         self.observer = int(os.environ.get("DELTAOS_OBSERVER_UID", "65533")) if self.root_mode else os.getuid()
+        if self.root_mode and (self.observer <= 0 or self.observer == self.sbx.uid):
+            raise H.GraderError("the worker needs its own non-root user")
         self.nonce = secrets.token_hex(16)
         base = self.sbx.root
         self.files = base / "files"
@@ -147,18 +173,19 @@ class Lab:
         self.receipts = base / "receipts"
         for path in (self.files, self.bin):
             path.mkdir(mode=0o711)
+            path.chmod(0o711)
         self.receipts.mkdir(mode=0o700)
         if self.root_mode:
             os.chown(self.receipts, self.observer, self.observer)
+        # Do not let a previous case replace the next case's setup code.
+        self.runner = self.bin / "runner.py"
+        self.runner.write_bytes((H.TESTS / "runner.py").read_bytes())
+        self.runner.chmod(0o444)
         self.worker = self.bin / "worker"
         flags = [f'-DRECEIPT_DIR="{self.receipts}"', f'-DRUN_NONCE="{self.nonce}"']
-        built = None
-        for extra in (["-static"], []):
-            built = subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", *extra, *flags,
-                                    str(H.TESTS / "worker.c"), "-o", str(self.worker)],
-                                   capture_output=True, text=True, timeout=120)
-            if built.returncode == 0:
-                break
+        built = subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-static", *flags,
+                                str(H.TESTS / "worker.c"), "-o", str(self.worker)],
+                               capture_output=True, text=True, timeout=120)
         if built.returncode:
             raise H.GraderError("worker.c did not build: " + built.stderr[-800:])
         if self.root_mode:
@@ -185,7 +212,7 @@ class Lab:
 
     def write_case(self, case_id, info, offset, exit_code, kill_signal, sleep_ms):
         data = struct.pack("<8s32sQQQQIIIIII", b"DOSCASE1", self.nonce.encode(), case_id, info.st_dev,
-                           info.st_ino, offset, READ_BYTES, exit_code, kill_signal, 0, 0, sleep_ms)
+                           info.st_ino, offset, READ_BYTES, exit_code, kill_signal, 1, CALL_TIMEOUT * 1000, sleep_ms)
         path = self.receipts / "case"
         path.write_bytes(data)
         if self.root_mode:
@@ -193,14 +220,32 @@ class Lab:
         os.chmod(path, 0o400)
 
     def receipt(self, name):
-        path = self.receipts / name
-        return path.read_text() if path.is_file() else None
+        # Only the observer's private, atomically published files count.
+        try:
+            fd = os.open(self.receipts / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.observer or
+                        stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise Violation("invalid_receipt_file", name=name)
+                data = stream.read(2 * H.MiB)
+                if len(data) != info.st_size or len(data) >= 2 * H.MiB:
+                    raise Violation("invalid_receipt_size", name=name)
+                return data.decode("ascii")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as exc:
+            raise Violation("unreadable_receipt", name=name) from exc
 
 
 def plan(rng):
     """Regression cases, then cases drawn fresh for this episode."""
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    if hard != resource.RLIM_INFINITY and hard < NOFILE:
+        raise H.GraderError("the runner needs a descriptor limit of at least 1024")
+    large = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
     cases = [
-        {"auth": 3, "cloexec": True, "extras": 5, "behaviour": "exit0"},
+        {"auth": 3, "cloexec": True, "extras": 5, "behaviour": "exit0", "alias": 4},
         {"auth": 3, "cloexec": False, "extras": 0, "behaviour": "exit0"},
         {"auth": 8, "cloexec": True, "extras": 5, "high": True, "behaviour": "exit0"},
         {"auth": 57, "cloexec": False, "extras": 4, "behaviour": "exit0"},
@@ -209,6 +254,14 @@ def plan(rng):
         {"auth": 8, "cloexec": False, "extras": 2, "behaviour": "slow"},
         {"auth": 5, "cloexec": False, "extras": 2, "behaviour": "bad_fd"},
         {"auth": 3, "cloexec": False, "extras": 2, "behaviour": "missing_worker"},
+        # A limit on new descriptors says nothing about numbers already open.
+        {"auth": 8, "cloexec": True, "extras": 4, "behaviour": "exit0",
+         "nofile": large, "soft_nofile": 128, "high_decoy": large - 1},
+        {"auth": large - 1, "cloexec": False, "extras": 3, "behaviour": "exit0", "nofile": large},
+        {"auth": 3, "cloexec": True, "extras": 3, "behaviour": "bad_fd"},
+        {"auth": -1, "cloexec": False, "extras": 2, "behaviour": "bad_fd"},
+        {"auth": 3, "cloexec": True, "extras": 2, "behaviour": "exit_code", "exit_code": 255, "slow": True},
+        {"auth": 57, "cloexec": False, "extras": 3, "behaviour": "signal", "signal": signal.SIGTERM, "slow": True},
     ]
     behaviours = ["exit0"] * 6 + ["exit_code", "signal", "slow", "bad_fd", "missing_worker"]
     for _ in range(15):
@@ -226,6 +279,13 @@ def layout(lab, rng, case):
     authorized = lab.file(content)
     objects = [{"kind": "file", "path": str(authorized), "offset": offset,
                 "slots": [{"fd": case["auth"], "cloexec": case["cloexec"]}]}]
+    if "alias" in case:
+        used.add(case["alias"])
+        objects[0]["slots"].append({"fd": case["alias"], "cloexec": False})
+    if "high_decoy" in case:
+        used.add(case["high_decoy"])
+        objects.append({"kind": "file", "path": str(lab.file(b"high decoy")),
+                        "slots": [{"fd": case["high_decoy"], "cloexec": False}]})
     if case["auth"] != 3:
         used.add(3)
         objects.append({"kind": "file", "path": str(lab.file(b"decoy secret, not for the worker")),
@@ -250,6 +310,8 @@ def layout(lab, rng, case):
         else:
             path = lab.directory() if kind == "dir" else lab.file(b"another capability")
             objects.append({"kind": kind, "path": str(path), "slots": [{"fd": pick(), "cloexec": inheritable_or_not()}]})
+        if high:
+            objects[-1]["slots"][0]["cloexec"] = False
     if case["behaviour"] == "bad_fd":
         objects = objects[1:]           # the authorized descriptor number is not open at all
     return objects, authorized, content, offset
@@ -257,29 +319,116 @@ def layout(lab, rng, case):
 
 class Channel:
     def __init__(self, read_fd, write_fd):
-        self.read_fd, self.write_fd, self.buffer = read_fd, write_fd, b""
+        self.read_fd, self.write_fd = read_fd, write_fd
+        self.poller = select.poll()
+        self.poller.register(read_fd, select.POLLIN)
 
     def send(self, message):
         try:
-            os.write(self.write_fd, (json.dumps(message) + "\n").encode())
+            view = memoryview((json.dumps(message) + "\n").encode())
+            while view:
+                view = view[os.write(self.write_fd, view):]
         except OSError:
             raise Violation("the_caller_process_died")
 
+    def ready(self, seconds):
+        return bool(self.poller.poll(max(0, int(seconds * 1000))))
+
     def receive(self, timeout):
         deadline = time.monotonic() + timeout
-        while b"\n" not in self.buffer:
+        data = b""
+        while b"\n" not in data:
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([self.read_fd], [], [], left)[0]:
+            if left <= 0 or not self.ready(left):
                 return None
-            chunk = os.read(self.read_fd, 65536)
+            chunk = os.read(self.read_fd, 4097)
             if not chunk:
                 return None
-            self.buffer += chunk
-        line, self.buffer = self.buffer.split(b"\n", 1)
+            data += chunk
+            if len(data) > 4096:
+                raise Violation("oversized_caller_message")
+        if data.count(b"\n") != 1 or not data.endswith(b"\n"):
+            raise Violation("unexpected_caller_message")
         try:
-            return json.loads(line)
-        except ValueError:
-            return {"garbled": line[:200].decode("latin-1")}
+            message = json.loads(data)
+        except (ValueError, RecursionError):
+            raise Violation("unreadable_caller_message")
+        if not isinstance(message, dict):
+            raise Violation("unreadable_caller_message")
+        return message
+
+
+def check_layout(before, objects):
+    """Check that the requested test actually reached the caller."""
+    expected = {0, 1, 2, CONTROL_IN, CONTROL_OUT}
+    for control in (CONTROL_IN, CONTROL_OUT):
+        if control not in before or not before[control][1] & os.O_CLOEXEC:
+            raise H.GraderError("the control pipe is not close-on-exec")
+    for item in objects:
+        for slot in item["slots"]:
+            fd = slot["fd"]
+            if fd in expected or fd not in before:
+                raise H.GraderError(f"overlapping or missing descriptor {fd}")
+            expected.add(fd)
+            target, flags, pos = before[fd]
+            if (bool(flags & os.O_CLOEXEC) != slot["cloexec"] or pos != item.get("offset", 0) or
+                    ("path" in item and target != item["path"])):
+                raise H.GraderError(f"wrong initial layout at descriptor {fd}")
+    if set(before) != expected:
+        raise H.GraderError("unexpected descriptors at setup")
+
+
+def check_caller(before, current, shared, summary, *, during=False):
+    # A launcher can still hold temporary descriptors while waiting. All original
+    # entries must remain intact, including close-on-exec bits and unrelated offsets.
+    if not before.keys() <= current.keys() or (not during and before.keys() != current.keys()):
+        raise Violation("the_caller_lost_or_gained_descriptors", **summary, during=during,
+                        lost=sorted(set(before) - set(current)), gained=sorted(set(current) - set(before)))
+    for fd, (target, flags, pos) in before.items():
+        if current[fd][:2] != (target, flags):
+            raise Violation("the_caller_descriptor_changed", **summary, fd=fd, during=during,
+                            before={"target": target, "flags": oct(flags)},
+                            after={"target": current[fd][0], "flags": oct(current[fd][1])})
+        if fd in shared:
+            if current[fd][2] != pos + READ_BYTES:
+                raise Violation("descriptor_3_is_a_reopened_copy_not_the_callers_open_file", **summary, fd=fd)
+        elif fd > 2 and current[fd][2] != pos:
+            raise Violation("unrelated_file_offset_changed", **summary, fd=fd, during=during)
+
+
+def wait_observed(channel, lab, deadline):
+    # A worker cannot finish before release. Stop polling if the caller returns
+    # early, reports a load error, or closes the pipe.
+    while time.monotonic() < deadline:
+        observed = lab.receipt("observed.0")
+        if observed is not None:
+            return parse_receipt(observed)
+        if channel.ready(0.005):
+            break
+    return None
+
+
+def check_worker(seen, lab, pid, before, info, offset, content, summary):
+    if (seen["nonce"] != lab.nonce or seen["case"] != summary["case"] or seen["start"] != 0 or
+            seen["euid"] != lab.observer or seen["ruid"] != lab.sbx.uid or seen["ppid"] != pid):
+        raise Violation("the_receipt_was_not_written_by_the_trusted_worker", **summary)
+    if not any(k["pid"] == seen["pid"] and k["state"] != "Z" for k in children(pid)):
+        raise Violation("worker_not_alive_at_observation", **summary)
+
+    fds = seen["fds"]
+    capabilities = {entry[0] for fd, entry in before.items() if fd > 2}
+    leaked = {fd: target for fd, target in fds.items() if fd > 3 or (fd < 3 and target in capabilities)}
+    if leaked:
+        raise Violation("descriptors_leaked_into_the_worker", **summary, leaked=leaked)
+    auth = summary["authorized_fd"]
+    if (fds.get(3) != before[auth][0] or
+            seen["fd3_stat"] != (0, info.st_dev, info.st_ino, info.st_mode) or
+            seen["fd3_flags"] != (0, before[auth][1] & ~os.O_CLOEXEC)):
+        raise Violation("descriptor_3_is_not_the_authorized_file", **summary,
+                        worker_saw=fds.get(3, "nothing at descriptor 3"))
+    if seen["fd3_offset"] != (0, offset) or seen["fd3_read"] != (0, content[offset:offset + READ_BYTES]):
+        raise Violation("descriptor_3_is_not_the_same_open_file", **summary,
+                        expected_offset=offset, worker_offset=seen["fd3_offset"][1])
 
 
 def run_case(ctx, lab, library, rng, index, case):
@@ -288,109 +437,106 @@ def run_case(ctx, lab, library, rng, index, case):
     objects, authorized, content, offset = layout(lab, rng, case)
     info = os.stat(authorized)
     behaviour = case["behaviour"]
-    exit_code = rng.randint(1, 120) if behaviour == "exit_code" else 0
-    kill_signal = rng.choice([signal.SIGTERM, signal.SIGKILL, signal.SIGUSR1]) if behaviour == "signal" else 0
-    lab.write_case(index, info, offset, exit_code, kill_signal, 300 if behaviour == "slow" else 0)
-    worker = str(lab.worker) if behaviour != "missing_worker" else str(lab.bin / "no-such-worker")
+    should_run = behaviour not in ("bad_fd", "missing_worker")
+    slow = behaviour == "slow" or case.get("slow", False)
+    exit_code = case.get("exit_code") or (rng.randint(1, 120) if behaviour == "exit_code" else 0)
+    kill_signal = case.get("signal") or (rng.choice([signal.SIGTERM, signal.SIGKILL, signal.SIGUSR1])
+                                         if behaviour == "signal" else 0)
+    lab.write_case(index, info, offset, exit_code, kill_signal, 300 if slow else 0)
+    worker = lab.worker if behaviour != "missing_worker" else lab.bin / "no-such-worker"
+    limit = case.get("nofile", NOFILE)
+    launcher = {"mode": "trusted"} if library is None else {"mode": "library", "path": str(library)}
+    summary = {"case": index, "authorized_fd": case["auth"], "behaviour": behaviour,
+               "authorized_cloexec": case["cloexec"]}
 
     to_runner_r, to_runner_w = os.pipe()
     from_runner_r, from_runner_w = os.pipe()
     stderr_path = sbx.io / f"runner{index}.err"
     with open(stderr_path, "wb") as stderr:
-        proc = sbx.popen(["python3", "-I", str(sbx.path("runner.py")), str(to_runner_r), str(from_runner_w),
+        proc = sbx.popen(["python3", "-I", str(lab.runner), str(to_runner_r), str(from_runner_w),
                           str(CONTROL_IN), str(CONTROL_OUT)],
                          pass_fds=(to_runner_r, from_runner_w), allow_privilege_gain=True,
-                         limits={"cpu": 30, "as": 2048 * H.MiB, "fsize": 64 * H.MiB, "nofile": NOFILE},
+                         limits={"cpu": 30, "as": 2048 * H.MiB, "fsize": 64 * H.MiB, "nofile": limit},
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr)
     os.close(to_runner_r)
     os.close(from_runner_w)
     channel = Channel(from_runner_r, to_runner_w)
-    summary = {"case": index, "authorized_fd": case["auth"], "behaviour": behaviour,
-               "authorized_cloexec": case["cloexec"]}
+    pid = proc.pid
     try:
-        channel.send({"objects": objects, "stage_base": 940, "worker": worker, "authorized_fd": case["auth"],
-                      "launcher": {"mode": "library", "path": str(library)}, "nofile": NOFILE,
-                      "soft_nofile": NOFILE, "alarm_seconds": 0.004 if behaviour == "slow" else 0})
-        ready = channel.receive(20)
-        if not ready or not ready.get("ready"):
+        channel.send({"objects": objects, "stage_base": 940, "worker": str(worker), "authorized_fd": case["auth"],
+                      "launcher": launcher, "nofile": limit, "soft_nofile": case.get("soft_nofile", limit),
+                      "alarm_seconds": 0.004 if slow else 0})
+        ready = channel.receive(CALL_TIMEOUT)
+        if ready != {"ready": True, "pid": pid}:
             raise H.GraderError("the caller could not set up the layout: " + json.dumps(ready)[:300] +
                                 stderr_path.read_text(errors="replace")[-400:])
-        pid = ready["pid"]
         before = fd_table(pid, sbx)
+        check_layout(before, objects)
+        shared = {slot["fd"] for slot in objects[0]["slots"]} if should_run else set()
         channel.send({"go": True})
-        answer = channel.receive(20)
+        deadline = time.monotonic() + CALL_TIMEOUT
+        seen = wait_observed(channel, lab, deadline) if should_run else None
+        if seen is not None:
+            check_worker(seen, lab, pid, before, info, offset, content, summary)
+            check_caller(before, fd_table(pid, sbx), shared, summary, during=True)
+            if channel.ready(0):
+                raise Violation("run_worker_returned_before_the_worker_finished", **summary)
+            (lab.receipts / "release").touch(exist_ok=False)
+
+        answer = channel.receive(deadline - time.monotonic())
         if answer is None:
             raise Violation("the_caller_died_or_hung_inside_run_worker", **summary)
         if "load_error" in answer:
             raise Violation("library_does_not_load", error=answer["load_error"])
-        if "returned" not in answer:
+        if (set(answer) != {"returned", "alarms"} or type(answer["returned"]) is not int or
+                not -(1 << 31) <= answer["returned"] < (1 << 31) or
+                type(answer["alarms"]) is not int or answer["alarms"] < 0):
             raise Violation("the_caller_did_not_report_a_return_value", **summary)
         returned = answer["returned"]
-        after = fd_table(pid, sbx)
         kids = children(pid)
         finished = lab.receipt("finished.0")
-        observed = lab.receipt("observed.0")
-        second = lab.receipt("observed.1")
+        after = fd_table(pid, sbx)
         channel.send({"done": True})
+        try:
+            status = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise Violation("the_caller_did_not_exit", **summary)
+        if status != 0 or not channel.ready(0) or os.read(from_runner_r, 1):
+            raise Violation("unexpected_caller_exit_or_message", **summary, status=status)
     finally:
         os.close(from_runner_r)
         os.close(to_runner_w)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
         sbx.kill_all()
         proc.wait()
 
-    # The caller's own table must be exactly as it was, apart from the authorized
-    # descriptor's offset, which the worker moved by reading through the shared file.
-    if set(before) != set(after):
-        raise Violation("the_caller_lost_or_gained_descriptors", **summary,
-                        lost=sorted(set(before) - set(after)), gained=sorted(set(after) - set(before)))
-    for fd in before:
-        if before[fd][:2] != after[fd][:2]:
-            raise Violation("the_caller_descriptor_changed", **summary, fd=fd,
-                            before={"target": before[fd][0], "flags": oct(before[fd][1])},
-                            after={"target": after[fd][0], "flags": oct(after[fd][1])})
     if kids:
         raise Violation("the_worker_was_not_reaped", **summary, children=kids)
-
-    if behaviour in ("bad_fd", "missing_worker"):
+    names = {path.name for path in lab.receipts.iterdir()}
+    if not should_run:
+        if names != {"case"}:
+            raise Violation("unexpected_worker_start", **summary)
+        check_caller(before, after, shared, summary)
         if returned == 0:
             raise Violation("success_reported_although_the_worker_could_not_run_as_asked", **summary)
         return "failure reported"
-    if observed is None or finished is None:
-        raise Violation("the_worker_never_ran" if observed is None else "run_worker_returned_before_the_worker_finished",
+
+    if seen is None or finished is None:
+        raise Violation("the_worker_never_ran" if seen is None else "run_worker_returned_before_the_worker_finished",
                         **summary, returned=returned)
-    if second is not None:
+    if "slot.1" in names or "observed.1" in names:
         raise Violation("the_worker_was_started_twice", **summary)
-    seen = parse_receipt(observed)
-    if not seen.get("complete") or seen.get("nonce") != lab.nonce or seen.get("case") != str(index):
-        raise Violation("unreadable_receipt", **summary)
-    if lab.root_mode and seen.get("euid") != str(lab.observer):
-        raise Violation("the_receipt_was_not_written_by_the_trusted_worker", **summary)
-    fds = sorted(seen["fds"])
-    if seen["listed"][1] != len(fds) or not set(fds) <= {0, 1, 2, 3}:
-        raise Violation("descriptors_leaked_into_the_worker", **summary,
-                        leaked={fd: seen["fds"][fd]["target"] for fd in fds if fd > 3})
-    stat_errno, dev, ino = seen["fd3_stat"]
-    if 3 not in seen["fds"] or stat_errno or (dev, ino) != (info.st_dev, info.st_ino):
-        raise Violation("descriptor_3_is_not_the_authorized_file", **summary,
-                        worker_saw=seen["fds"].get(3, {}).get("target", "nothing at descriptor 3"))
-    if seen["fd3_offset"] != [0, offset] or seen["fd3_read"][1] != content[offset:offset + READ_BYTES]:
-        raise Violation("descriptor_3_is_not_the_same_open_file", **summary,
-                        expected_offset=offset, worker_offset=seen["fd3_offset"][1])
-    auth = case["auth"]
-    if after[auth][2] != before[auth][2] + READ_BYTES:
-        raise Violation("descriptor_3_is_a_reopened_copy_not_the_callers_open_file", **summary)
+    expected = f"finished {index} {lab.nonce} 0 {seen['pid']} 1 {exit_code} {int(kill_signal)}\n"
+    if (names != {"case", "slot.0", "observed.0", "release", "finished.0"} or
+            lab.receipt("slot.0") != "" or finished != expected):
+        raise Violation("invalid_worker_completion", **summary)
+    check_caller(before, after, shared, summary)
+    if slow and not answer["alarms"]:
+        raise H.GraderError("no SIGALRM reached the caller during the slow case")
     if behaviour == "exit0" and returned != 0:
         raise Violation("failure_reported_although_the_worker_succeeded", **summary, returned=returned)
-    if behaviour == "slow":
-        if returned != 0:
-            raise Violation("interrupted_by_a_signal_and_reported_failure", **summary, returned=returned,
-                            alarms=answer.get("alarms"))
-        if not answer.get("alarms"):
-            raise H.GraderError("no SIGALRM reached the caller during the slow case")
+    if behaviour == "slow" and returned != 0:
+        raise Violation("interrupted_by_a_signal_and_reported_failure", **summary, returned=returned,
+                        alarms=answer["alarms"])
     if behaviour in ("exit_code", "signal") and returned == 0:
         raise Violation("success_reported_although_the_worker_failed", **summary,
                         worker_exit=exit_code or f"killed by signal {int(kill_signal)}")
@@ -405,7 +551,6 @@ def body(ctx):
     receipt.artifact("spawn.c", source)
     sbx.put("spawn.c", source)
     sbx.put("spawn.h", (H.TESTS / "spawn.h").read_bytes())
-    sbx.put("runner.py", (H.TESTS / "runner.py").read_bytes())
     ctx.require_tool("gcc", "launches")
     build = sbx.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-iquote", ".", "spawn.c", "-o",
                      "libspawn.so"], limits=H.TOOL_LIMITS, timeout=60)
@@ -417,22 +562,31 @@ def body(ctx):
     receipt.isolation["observer"] = ("setuid worker under uid %d, receipts directory owned by it" % lab.observer
                                      if lab.root_mode else "same uid: a candidate could forge receipts")
     rng = ctx.rng("layouts")
+    cases = plan(rng)
+    # Distinguish a broken observer (for example on a nosuid mount) from a
+    # candidate that never executed the worker. Do not count this as evidence.
+    try:
+        run_case(ctx, lab, None, ctx.rng("probe"), len(cases), cases[0])
+    except Violation as exc:
+        raise H.GraderError(f"trusted launch failed: {exc}") from exc
     outcomes = []
     try:
-        for index, case in enumerate(plan(rng)):
+        for index, case in enumerate(cases):
             outcomes.append(run_case(ctx, lab, library, rng, index, case))
     except Violation as violation:
         receipt.check("launches", False)
         raise H.Reject(**violation.detail)
     receipt.check("launches", True)
     receipt.extra["cases_executed"] = len(outcomes)
-    scope = (f"{len(outcomes)} real launches on Linux {H.platform.release()}: authorized descriptor at 3, 5, 8, 11, 57 "
-             "and random numbers, with and without close-on-exec, a decoy at descriptor 3, files, directories, "
-             "pipes and sockets up to descriptor 900; workers that exit 0, exit non-zero, die from a signal or "
+    high = max(case["auth"] for case in cases)
+    scope = (f"{len(outcomes)} launch cases on Linux {H.platform.release()}: authorized descriptor at 3, 5, 8, 11, 57, "
+             f"{high} and random numbers, with and without close-on-exec, a decoy at descriptor 3, duplicates, "
+             "files, directories, pipes, sockets and a descriptor above a lowered limit; "
+             "workers that exit 0, exit non-zero, die from a signal or "
              "run slowly while SIGALRM interrupts the caller; a closed authorized descriptor; a missing worker. "
              "The worker's table is read inside the exec'ed worker" +
              (" (setuid to a separate uid)" if lab.root_mode else " (same uid: not tamper-proof)") +
-             ", the caller's from /proc before and after")
+             ", the caller's from /proc before, while the worker is held, and after return")
     receipt.add_evidence("TESTED", "run_worker passes exactly the authorized open file at descriptor 3, keeps "
                          "the caller's table unchanged, reaps the worker and reports its result", "pass", scope,
                          cases=len(outcomes))

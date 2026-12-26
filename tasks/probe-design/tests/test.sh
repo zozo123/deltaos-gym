@@ -1,3 +1,4 @@
-#!/bin/sh
-set -eu
-exec python3 "$(dirname "$0")/grade.py"
+#!/bin/bash
+set -euo pipefail
+
+exec python3 "$(dirname -- "$0")/grade.py"

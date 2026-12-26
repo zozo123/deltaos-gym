@@ -21,15 +21,20 @@ int run_worker(const char *worker_executable, int authorized_fd) {
         }
         DIR *dir = opendir("/proc/self/fd");
         if (!dir) _exit(126);
-        int listing = dirfd(dir), found[2048], count = 0;
-        struct dirent *entry;
-        while ((entry = readdir(dir)) != NULL && count < 2048) {
+        int listing = dirfd(dir);
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            if (entry == NULL) {
+                if (errno == EINTR) continue;
+                if (errno) _exit(126);
+                break;
+            }
             if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
             int fd = atoi(entry->d_name);
-            if (fd > 3 && fd != listing) found[count++] = fd;
+            if (fd > 3 && fd != listing) close(fd);
         }
-        closedir(dir);
-        for (int i = 0; i < count; i++) close(found[i]);
+        if (closedir(dir) != 0) _exit(126);
         execl(worker_executable, worker_executable, (char *)0);
         _exit(127);
     }

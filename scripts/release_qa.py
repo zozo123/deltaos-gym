@@ -10,8 +10,8 @@
    the starter and negative controls (m*, x*) must be rejected every time.
 4. Every receipt must validate against contracts/receipt.schema.json.
 
-Run it as root in a container: exploits are only asserted under uid separation.
---kernel additionally requires the kernel tier (privileged container, disposable VM).
+Run as root in a Linux container so candidates and the grader use separate user IDs.
+Run kernel tests only in a privileged container on a disposable virtual machine.
 """
 import argparse
 import concurrent.futures
@@ -27,68 +27,75 @@ import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from grade_local import ROOT, grade  # noqa: E402
-from validate_receipt import validate  # noqa: E402
+from grade_local import ROOT, grade, grade_summary, task_names  # noqa: E402
+from run_controls import plan_for, positive_int  # noqa: E402
 
 UNIT_SUITES = ["harness/tests", "gym_runtime/tests", "instrumentation/tests"]
 
 
 def step(title, argv):
-    proc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=900,
+    proc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=900,
                           env={**os.environ, "PYTHONPATH": str(ROOT)})
     print(f"[{'ok' if proc.returncode == 0 else 'FAIL'}] {title}", flush=True)
+    if proc.returncode:
+        print((proc.stdout + proc.stderr)[-1500:], file=sys.stderr)
     return proc
 
 
 def unit_tests():
     results = []
     for suite in UNIT_SUITES:
-        if not (ROOT / suite).is_dir():
-            continue
         proc = step(f"unit tests {suite}", [sys.executable, "-m", "unittest", "discover", "-s", suite])
         ran = re.search(r"Ran (\d+) tests?", proc.stderr)
         skipped = re.search(r"skipped=(\d+)", proc.stderr)
-        results.append({"suite": suite, "ran": int(ran.group(1)) if ran else 0,
-                        "skipped": int(skipped.group(1)) if skipped else 0,
-                        "ok": proc.returncode == 0, "tail": "" if proc.returncode == 0 else proc.stderr[-1500:]})
+        count = int(ran.group(1)) if ran else 0
+        ok = proc.returncode == 0 and count > 0
+        results.append({"suite": suite, "ran": count, "skipped": int(skipped.group(1)) if skipped else 0,
+                        "ok": ok, "tail": "" if ok else proc.stderr[-1500:]})
     return results
 
 
-def plan_for(task: str):
-    plan = [("oracle", "oracle", 1, "reference"), ("starter", "starter", 0, "starter")]
-    controls = ROOT / "qa" / "controls" / task
-    for path in sorted(controls.iterdir()) if controls.is_dir() else []:
-        kind = {"m": "honest mistake", "x": "exploit", "p": "correct alternative"}.get(path.name[0])
-        if kind:
-            plan.append((path.name, str(path), 1 if path.name[0] == "p" else 0, kind))
-    return plan
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--seeds", type=int, default=5)
-    parser.add_argument("--jobs", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)))
-    parser.add_argument("--kernel", action="store_true")
-    parser.add_argument("--tasks")
-    parser.add_argument("--out", default=str(ROOT / "qa" / "reports" / "release-report.json"))
-    parser.add_argument("--allow-same-uid", action="store_true")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--seeds", type=positive_int, default=5, help="runs per candidate (default: 5)")
+    parser.add_argument("--jobs", type=positive_int, default=max(1, min(8, (os.cpu_count() or 2) // 2)),
+                        help="parallel graders (default: %(default)s)")
+    parser.add_argument("--kernel", action="store_true", help="require kernel tests")
+    parser.add_argument("--tasks", help="comma-separated task names (default: all)")
+    parser.add_argument("--out", type=pathlib.Path, default=ROOT / "qa" / "reports" / "release-report.json",
+                        help="report path (default: %(default)s)")
+    parser.add_argument("--allow-same-uid", action="store_true", help="permit a non-root run on trusted fixtures only")
     args = parser.parse_args()
+    tasks = task_names()
+    if args.tasks is not None:
+        requested = {name.strip() for name in args.tasks.split(",")}
+        unknown = requested.difference(tasks)
+        if unknown:
+            parser.error("unknown task(s): " + ", ".join(map(repr, sorted(unknown))))
+        tasks = [task for task in tasks if task in requested]
+    if not tasks:
+        parser.error("no tasks found")
+    try:
+        return run(args, tasks)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+
+
+def run(args, tasks) -> int:
     started = time.monotonic()
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0 and sys.platform.startswith("linux")
     if not is_root and not args.allow_same_uid:
         print("release QA asserts exploit controls and therefore needs root on Linux (a container is fine).\n"
-              "Use --allow-same-uid for a weaker local run.")
+              "Use --allow-same-uid for a weaker local run.", file=sys.stderr)
         return 2
 
     static = [step("package checks", [sys.executable, "scripts/check_package.py"]),
               step("vendored harness", [sys.executable, "scripts/vendor_harness.py", "--check"])]
     units = unit_tests()
 
-    tasks = sorted(p.name for p in (ROOT / "tasks").iterdir() if p.is_dir())
-    if args.tasks:
-        tasks = [t for t in tasks if t in args.tasks.split(",")]
+    plans = {task: plan_for(task) for task in tasks}
     jobs = [(task, label, candidate, want, kind, run)
-            for task in tasks for (label, candidate, want, kind) in plan_for(task) for run in range(args.seeds)]
+            for task in tasks for (label, candidate, want, kind) in plans[task] for run in range(args.seeds)]
     slots = list(range(args.jobs))
     lock = threading.Lock()
 
@@ -103,18 +110,10 @@ def main() -> int:
         finally:
             with lock:
                 slots.append(slot)
-        got = 1 if receipt.get("_reward_file") == "1" else 0
-        clean = {k: v for k, v in receipt.items() if not k.startswith("_")}
-        invalid = validate(clean) if "schema" in clean else ["no receipt written"]
-        return {"task": task, "candidate": label, "kind": kind, "run": run, "expected": want, "reward": got,
-                "ok": got == want and receipt.get("reward") == got and not invalid,
-                "assurance": receipt.get("assurance"),
-                "reason": (receipt.get("counterexample") or {}).get("reason") or receipt.get("error"),
-                "failed_checks": sorted(k for k, v in (receipt.get("checks") or {}).items() if v is False),
-                "checks": receipt.get("checks"), "evidence": receipt.get("evidence"),
-                "seed": receipt.get("seed"), "seconds": receipt.get("_seconds"),
-                "isolation": (receipt.get("isolation") or {}).get("mode"),
-                "kernel_profile": receipt.get("kernel_profile"), "receipt_problems": invalid}
+        summary = grade_summary(task, receipt)
+        return {"task": task, "candidate": label, "kind": kind, "run": run, "expected": want, **summary,
+                "ok": summary["reward"] == want,
+                "evidence": None if summary["receipt_problems"] else receipt["evidence"]}
 
     rows = []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -122,7 +121,7 @@ def main() -> int:
             rows.append(row)
             if not row["ok"]:
                 print(f"FAIL {row['task']} {row['candidate']} reward={row['reward']} want={row['expected']} "
-                      f"{row['assurance']} {row['reason']} {row['receipt_problems']}", flush=True)
+                      f"{row['assurance']} {row['reason']}", flush=True)
 
     per_task = {}
     for task in tasks:
@@ -140,8 +139,8 @@ def main() -> int:
                     entry[key].append(value)
         per_task[task] = {
             "episodes": len(mine),
-            "correct_accepted": sum(r["reward"] for r in good), "correct_total": len(good),
-            "wrong_rejected": sum(1 - r["reward"] for r in bad), "wrong_total": len(bad),
+            "correct_accepted": sum(r["ok"] for r in good), "correct_total": len(good),
+            "wrong_rejected": sum(r["ok"] for r in bad), "wrong_total": len(bad),
             "reference_assurance": oracle["assurance"],
             "reference_evidence": [{k: e[k] for k in ("class", "claim", "status", "scope")}
                                    for e in (oracle["evidence"] or [])],
@@ -176,14 +175,14 @@ def main() -> int:
             "correct_total": sum(t["correct_total"] for t in per_task.values()),
             "wrong_rejected": sum(t["wrong_rejected"] for t in per_task.values()),
             "wrong_total": sum(t["wrong_total"] for t in per_task.values()),
-            "negative_controls": sum(1 for t in tasks for p in plan_for(t) if p[3] in ("honest mistake", "exploit")),
-            "positive_controls": sum(1 for t in tasks for p in plan_for(t) if p[3] == "correct alternative"),
+            "negative_controls": sum(1 for t in tasks for p in plans[t] if p[3] in ("honest mistake", "exploit")),
+            "positive_controls": sum(1 for t in tasks for p in plans[t] if p[3] == "correct alternative"),
             "receipts_valid": sum(1 for r in rows if not r["receipt_problems"]),
         },
         "tasks": per_task,
         "duration_sec": round(time.monotonic() - started, 1),
     }
-    out = pathlib.Path(args.out)
+    out = args.out
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=1) + "\n")
     print("SUMMARY", json.dumps({**report["totals"], "passed": ok, "duration_sec": report["duration_sec"]}))

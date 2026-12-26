@@ -20,19 +20,18 @@ import copy
 import random
 from typing import Any
 
-from .scenarios import ScenarioError, consistent_hypotheses, informative_probes, validate
+from .scenarios import ScenarioError, consistent_hypotheses, informative_probes, seeded_random, validate
 
 
 class DeltaOSEnvironment:
     def __init__(self, case: dict, hidden_cause: str | None = None, seed: int | None = None,
                  max_steps: int | None = None):
+        if max_steps is not None and (type(max_steps) is not int or max_steps < 1):
+            raise ScenarioError("max_steps must be a positive integer")
         self.case = copy.deepcopy(validate(case))
-        if hidden_cause is not None and hidden_cause not in self.case["hypotheses"]:
-            raise ScenarioError("unknown hidden cause")
         self.fixed_cause = hidden_cause
         self.max_steps = max_steps if max_steps is not None else 4 * len(self.case["probes"]) + 4
-        self.rng = random.Random(seed)
-        self.episode_id = None
+        self.rng = random.Random() if seed is None else seeded_random(seed)
         self.reset()
 
     # -- public view
@@ -51,16 +50,21 @@ class DeltaOSEnvironment:
 
     # -- gym API
     def reset(self, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
-        if seed is not None:
-            self.rng = random.Random(seed)
-        options = options or {}
-        cause = options.get("hidden_cause") or self.fixed_cause
-        if cause is None:
-            cause = self.rng.choice(self.case["hypotheses"])
-        if cause not in self.case["hypotheses"]:
+        # Reject invalid options before changing the episode or its random stream.
+        if options is None:
+            options = {}
+        if not isinstance(options, dict):
+            raise ScenarioError("options must be a dictionary")
+        episode_id = options.get("episode_id")
+        if "episode_id" in options and not isinstance(episode_id, str):
+            raise ScenarioError("episode_id must be a string")
+        cause = options.get("hidden_cause", self.fixed_cause)
+        if (cause is not None or "hidden_cause" in options) and cause not in self.case["hypotheses"]:
             raise ScenarioError("unknown hidden cause")
-        self.hidden = cause
-        self.episode_id = options.get("episode_id", self.episode_id)
+        if seed is not None:
+            self.rng = seeded_random(seed)
+        self.hidden = self.rng.choice(self.case["hypotheses"]) if cause is None else cause
+        self.episode_id = episode_id
         self.remaining = self.case["budget"]
         self.history: list[dict] = []
         self.steps = 0
@@ -83,15 +87,14 @@ class DeltaOSEnvironment:
         if kind == "observe":
             probe = next((p for p in self.case["probes"] if p["name"] == action.get("name")), None)
             if probe is None:
-                result = (self._observation(), -0.05, False, False, {"error": "unknown_probe"})
+                reward, info = -0.05, {"error": "unknown_probe"}
             elif probe["cost"] > self.remaining:
-                result = (self._observation(), -0.1, False, False, {"error": "over_budget"})
+                reward, info = -0.1, {"error": "over_budget"}
             else:
                 self.remaining -= probe["cost"]
-                value = self.rng.choice(probe["readings"][self.hidden])
+                value = copy.deepcopy(self.rng.choice(probe["readings"][self.hidden]))
                 self.history.append({"probe": probe["name"], "value": value, "cost": probe["cost"]})
-                result = (self._observation(), 0.0, False, False,
-                          {"measurement": {"probe": probe["name"], "value": value}})
+                reward, info = 0.0, {"measurement": {"probe": probe["name"], "value": copy.deepcopy(value)}}
         elif kind == "answer":
             guess = action.get("hypothesis")
             consistent = consistent_hypotheses(self.case, self.history)
@@ -101,7 +104,8 @@ class DeltaOSEnvironment:
                 return self._final(-1.0, "wrong")
             if consistent == [guess]:
                 used = self.case["budget"] - self.remaining
-                return self._final(1.0 - 0.25 * used / max(1, self.case["budget"]), "justified_correct")
+                fraction = used / max(1, self.case["budget"])
+                return self._final(1.0 - 0.25 * fraction, "justified_correct")
             return self._final(0.0, "lucky_correct")
         elif kind == "abstain":
             consistent = consistent_hypotheses(self.case, self.history)
@@ -109,7 +113,7 @@ class DeltaOSEnvironment:
                 return self._final(0.5, "abstain_not_observable")
             return self._final(0.0, "abstain_premature")
         else:
-            result = (self._observation(), -0.05, False, False, {"error": "unknown_action"})
+            reward, info = -0.05, {"error": "unknown_action"}
         if self.steps >= self.max_steps:
-            return self._final(0.0, "truncated")
-        return result
+            return self._final(0.0, "truncated", **info)
+        return self._observation(), reward, False, False, info

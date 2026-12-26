@@ -1,44 +1,70 @@
 # Changelog
 
+## Unreleased
+
+- Expanded the outgoing policy check to cover every value of the previous
+  decision. Any nonzero value means the connection was already allowed.
+- Added checks for quota limits, repeated routing decisions, file cleanup
+  after errors, open files during worker execution and exact probe costs.
+- Added [controls](qa/controls), submissions with known expected results.
+  The saved release reports predate these changes.
+- Updated the task instructions, local grading examples and project site.
+  The site checks the displayed run counts against the recorded rewards.
+
 ## 1.0.0 (2026-11-24)
 
-The graders are rewritten. Version 0.5 rejected its 20 planted mutants and accepted
-27 of 27 further wrong candidates (`qa/reports/v05-escape-matrix.json`).
+Replaced the graders after [testing the 0.5 graders](qa/reports/v05-escape-matrix.json).
+They rejected all 20 original planted bugs but accepted 27 of 27 new wrong submissions:
+14 ordinary mistakes and 13 attempts to get credit without solving the task.
 
-**Graders**
-- One trusted harness (`harness/deltaos_harness.py`), vendored into every task: candidate
-  code never runs in the grader's process; as root it runs under another uid that can
-  neither read `tests/` nor write the verdict; everything it starts is killed before the
-  verdict; fresh hidden cases per episode from a recorded seed; fail closed.
-- Receipts (`receipt.json`, `contracts/receipt.schema.json`): every claim with its
-  evidence class and scope, the artifact's SHA-256, the seed, a digest of the grader.
-- BPF tasks: the candidate is preprocessed once for the BPF target and must be plain
-  integer C; CBMC proves it against the contract for every input; an optional kernel
-  tier loads it, runs every case through the compiled bytecode and attaches it for real.
-- `vfs-crash-atomicity`: model checking against a stated Linux persistence model
-  (fsync errors reported once, close after fsync, directory fsync), every schedule of
-  short writes, interrupted writes and up to two I/O errors for small payloads.
-- `fd-capability-boundary`: real launches; the worker is a setuid observer under its own
-  uid; the caller's descriptor table is read from `/proc` before and after.
-- `probe-design`: the solver runs sandboxed; answers are type-checked; fresh instances.
+### Grading and receipts
 
-**Tasks**
-- New: `upatch-rpl-predicate`, from shirudo's tutorial on turning a kernel fix
-  (CVE-2026-63984) into a BPF detector.
-- All tasks are Harbor schema 1.4 with a separate verifier image.
+- All six tasks use the Harbor task runner's format 1.4 and a separate grading container.
+- Each task includes the same [grading code](harness/deltaos_harness.py). It runs
+  submissions in separate processes. When the grader runs as root on Linux, it uses
+  a different user ID for submissions and restricts access to its tests and results.
+- The grader writes a reward of `0` before grading and changes it to `1` only on a pass.
+  The [receipt](contracts/receipt.schema.json) records what each check established,
+  fingerprints of the submitted file and grader, and the seed used to generate test cases.
+- The eBPF tasks (small programs that run in the Linux kernel) use the same restricted
+  C source for compilation, testing and proof. CBMC, a bounded model checker for C,
+  checks all modeled inputs. Optional kernel checks run the compiled programs in Linux.
 
-**Controls and QA**
-- `qa/controls/<task>/`: 65 honest mistakes and exploits (45 that v0.5 never saw), plus 17
-  correct alternatives that must be accepted. `scripts/release_qa.py` runs everything.
+### Tasks
 
-**Step environment**
-- Rewards a justified answer, not a lucky one; abstaining is right when nothing
-  affordable can separate the remaining causes; seeded resets; baseline policies;
-  the hidden cause is no longer accepted on the command line.
+- Added [`upatch-rpl-predicate`](tasks/upatch-rpl-predicate/instruction.md), based on
+  [shirudo's tutorial](docs/shirudo.md). It checks all 256 inputs to a detector for
+  the IPv6 routing bug CVE-2026-63984.
+- [`vfs-crash-atomicity`](tasks/vfs-crash-atomicity/instruction.md) checks every crash
+  point in the [file system model](tasks/vfs-crash-atomicity/tests/vfs_api.h) for
+  0–3 byte writes, including short writes, up to two interruptions and up to two
+  input/output errors. It samples larger writes.
+- [`fd-capability-boundary`](tasks/fd-capability-boundary/instruction.md) checks which
+  open files reach the worker, compares the caller's file handles before and after
+  launch, and tests worker failures and interrupted waits.
+- [`probe-design`](tasks/probe-design/instruction.md) checks answer types and compares
+  each choice of measurements against the cheapest valid set on fixed and new cases.
 
-**Removed**
-- Pricing and pitch material, superseded QA reports and scripts.
+### Release checks
+
+The [Linux 7.1.4](qa/reports/release-report.json) and
+[Linux 7.0.0-1014-aws](qa/reports/release-report-linux-7.0.json) reports cover the
+reference solutions, starters and release controls. In both runs the graders
+rejected all 65 incorrect controls and accepted all 17 correct alternatives
+on every seed (the value used to generate random cases).
+
+### Diagnosis simulator
+
+The [simulator](gym_runtime/README.md) rewards answers supported by observations, not
+lucky guesses. It rewards abstaining when several causes still fit and no affordable
+measurement can distinguish them. Added repeatable runs and example strategies.
+The command-line interface accepts a file for the hidden cause, not the cause itself.
+
+### Removed
+
+- Pricing and promotional material, obsolete reports and superseded test scripts.
 
 ## 0.5.0 (2026-11-23)
 
-First research prototype: five Harbor-style tasks, a step environment, 20 planted mutants.
+First prototype: [five tasks](legacy/v0.5/tasks), a diagnosis simulator and 20
+deliberately faulty submissions for testing the graders.

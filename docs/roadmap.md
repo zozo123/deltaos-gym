@@ -1,19 +1,27 @@
-# Not built yet
+# Proposed work
 
-Six tasks is a seed, not a benchmark. This is what is missing, most useful first.
+These are proposals, not features of the [six v1.0 tasks](design.md).
 
-- **Tasks from the kernel's fix stream.** Turn bound-fix commits into predicate tasks
-  automatically (see [shirudo](shirudo.md)). One exists, written by hand.
-- **Mitigations that refuse, not only record.** An `fmod_ret`, LSM or netfilter program
-  that blocks the dangerous input, graded against a reproducer in a disposable VM.
-- **Concurrency.** The quota task is single-threaded. Map updates from several CPUs
-  need a linearizability check.
-- **A real filesystem behind the VFS task.** The persistence model is stated and small.
-  Agreement with ext4 or XFS under injected faults (dm-flakey, dm-log-writes) is not shown.
-- **`io_uring` cancellation, `sched_ext` fairness, ring-buffer loss accounting.** Named
-  in the original plan, not started.
-- **A measured difficulty curve.** Model results on the current tasks are in the README.
-  Tasks that current models fail for the right reasons are the next thing to write.
-- **Signed receipts.** Receipts are plain JSON today.
-- **The flagship episode.** One request that crosses a Python service, a C worker, the
-  filesystem and a BPF policy, with fault injection at every boundary.
+- **Generate detector tasks from kernel fixes.** The [existing example](shirudo.md)
+  asks for a predicate, a yes/no rule derived from a changed limit. Automate
+  the step from a suitable fix to a task and an independent check.
+- **Test prevention as well as detection.** Add a task that blocks the affected
+  operation instead of just counting it. Check both refused and permitted
+  operations in a disposable virtual machine.
+- **Check concurrent updates.** The [quota task](../tasks/quota-overflow-preservation/instruction.md)
+  handles one update at a time. Check whether overlapping updates behave like
+  some sequence of individual updates that respects their timing.
+- **Compare the crash model with real storage.** Inject errors on Linux file
+  systems such as ext4 and XFS and compare the results with the
+  [publish model](../tasks/vfs-crash-atomicity/tests/vfs_api.h).
+- **Add more Linux tasks.** Test cancellation of asynchronous operations
+  (`io_uring`), fairness in custom schedulers (`sched_ext`) and how many events
+  are lost when a fixed-size event buffer fills up.
+- **Measure difficulty.** The [release results](../qa/reports/release-report.json)
+  test graders, not coding agents. Measure how often agents solve unfamiliar tasks under the same
+  budget, as proposed in the [research program](research-program.md).
+- **Sign receipts.** A [receipt](evidence.md) records the grade and identifies
+  the submitted file but does not establish who graded it.
+- **Test one request end to end.** Follow a request through a Python service,
+  a C worker, a file system and a kernel policy. Introduce failures at each
+  boundary and check what the caller sees.

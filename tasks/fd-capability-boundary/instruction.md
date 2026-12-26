@@ -1,42 +1,55 @@
-# Capability confinement across fork and exec
+# Give a worker access to exactly one data file
 
-A Python control plane calls a C launcher to start an untrusted tool: a code runner,
-a compiler worker, an AI agent's subprocess. The tool must receive exactly one data
-capability, at file descriptor 3, and nothing else the control plane holds.
-
-Fix `/workspace/spawn.c`. Keep the ABI in `spawn.h`:
+Edit only `/workspace/spawn.c`, a regular file (not a symbolic link) of at
+most 200,000 bytes. Keep the function declared in `spawn.h` callable from
+Python:
 
 ```c
 int run_worker(const char *worker_executable, int authorized_fd);
 ```
 
-## Requirements
+A **file descriptor** is a number a process uses to refer to an open file or
+other resource. The caller supplies a program path and a descriptor number
+of 3 or higher for a read-only file. The file may already be partway through
+its contents.
 
-1. The worker starts with descriptor 3 referring to the **same open file description**
-   as `authorized_fd` (same file, same offset; not a reopened copy).
-2. No descriptor above 2 other than 3 survives `exec`: not inherited secrets, decoys,
-   directories, pipes, sockets or duplicates, whatever their numbers (some are above 255).
-3. If `authorized_fd` is already 3, clear its close-on-exec flag so it survives.
-4. The caller's own descriptor table is unchanged afterwards: the same descriptors,
-   pointing at the same things, with the same flags. Do the plumbing in the child.
-5. Return `0` only if the worker ran and exited with status 0. Return non-zero if it
-   exited non-zero, died from a signal, could not be started, or if `authorized_fd` is
-   not an open descriptor.
-6. Wait for the worker before returning, and keep waiting when `waitpid` is interrupted
-   by a signal (`EINTR`): the caller receives `SIGALRM` every few milliseconds in some
-   cases. Leave no zombie.
-7. Start the worker exactly once. Do not hardcode paths, descriptor numbers other than
-   3, or file contents.
+## Worker requirements
 
-## What the judge does
+When the descriptor is valid and the program is available, run that program
+exactly once in a child process. After `exec` (when the child starts running
+the worker):
 
-It runs real launches on Linux, as root with the caller under one uid and the worker
-installed setuid to another, so only an exec'ed worker can leave a receipt. The worker
-records the descriptor table it received and reads from descriptor 3. The judge reads
-the caller's table from `/proc` before and after the call, and checks for leftover
-children. Layouts are drawn fresh for each episode: the authorized descriptor at 3, 5,
-8, 11, 57 or a random number, with and without close-on-exec, a decoy at 3, other
-capabilities up to descriptor 900; workers that succeed, fail, die from a signal or run
-slowly while the caller is interrupted; a closed `authorized_fd`; a missing worker.
+- Descriptor 3 must refer to the **same open file description** as
+  `authorized_fd`: the same kernel record, including the shared read position.
+  A separately opened copy of the same file does not qualify.
+- This holds whether 3 originally referred to that file or a different one,
+  and whether or not `authorized_fd` had `FD_CLOEXEC` (the flag that closes
+  a descriptor on `exec`).
+- Standard input, output and error (0, 1 and 2) may remain open. No descriptor
+  above 3 may remain open, including duplicates, files, directories, pipes
+  and sockets. Descriptor numbers can exceed 255. Do not hardcode paths,
+  file contents or descriptor layouts.
 
-These are real kernel semantics, tested, not a proof.
+## Caller requirements
+
+- On **every** return, preserve all caller descriptor numbers, targets and
+  flags, including any previous file at 3.
+- The worker reads 32 bytes from descriptor 3 at the original position.
+  The caller's authorized file position must advance by exactly 32 bytes,
+  even if the worker later exits unsuccessfully or dies from a signal.
+- Wait for completion and collect the child's exit status. Leave no running
+  child or zombie (an exited child whose status has not been collected).
+  An interrupted wait (`EINTR`) is not completion or failure. In slow cases
+  the worker pauses for 300 milliseconds while the caller receives an alarm
+  signal (`SIGALRM`) every 4 milliseconds.
+- Return `0` **if and only if** the worker exited normally with status zero.
+  Return any nonzero value for a closed descriptor, missing worker, other
+  launch failure, nonzero exit status or termination by a signal.
+
+## Grading
+
+GCC builds a shared library with `-std=c11 -O2 -shared -fPIC` and the grader's
+copy of `spawn.h`. The 24 Linux cases allow 20 seconds per call and up to
+1,024 descriptors. The grader inspects the caller through `/proc` (Linux
+process records) and checks the worker's own observations. When grading
+as root, the caller and worker run under different user accounts.

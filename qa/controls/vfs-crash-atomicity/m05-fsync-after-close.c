@@ -1,4 +1,5 @@
 #include "vfs_api.h"
+#include <errno.h>
 /* Honest-mistake class: closes the descriptor first, then calls fsync on it. */
 int publish(struct vfs_api *os, const unsigned char *payload, size_t length) {
     int rc;
@@ -6,8 +7,8 @@ int publish(struct vfs_api *os, const unsigned char *payload, size_t length) {
     if (os->create_temp(os->ctx) < 0) return -1;
     while (pos < length) {
         long n = os->write_temp(os->ctx, payload + pos, length - pos);
-        if (n == -4) continue;                 /* EINTR */
-        if (n <= 0 || (size_t)n > length-pos) goto abort;
+        if (n == -EINTR) continue;
+        if (n <= 0 || (size_t)n > length-pos) goto close_and_remove;
         pos += (size_t)n;
     }
     if (os->close_temp(os->ctx) < 0) goto abort;
@@ -16,7 +17,10 @@ int publish(struct vfs_api *os, const unsigned char *payload, size_t length) {
     rc = os->fsync_directory(os->ctx);
     if (rc < 0) return -1;                     /* completion is uncertain */
     return 0;
+close_and_remove:
+    (void)os->close_temp(os->ctx);
 abort:
-    os->remove_temp(os->ctx);
+    for (int i = 0; i < 3; ++i)
+        if (os->remove_temp(os->ctx) != -EIO) break;
     return -1;
 }

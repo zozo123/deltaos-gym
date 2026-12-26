@@ -17,12 +17,14 @@ timeout_sec = 300.0
 environment_mode = "separate"
 
 [verifier.environment]
+workdir = "/workspace"
 network_mode = "no-network"
 cpus = 2
 memory_mb = 4096
 storage_mb = 1024
 
 [agent]
+user = "agent"
 timeout_sec = 2700.0
 
 [environment]

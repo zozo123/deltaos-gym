@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Turn the TSV from scripts/legacy_escape_matrix.sh into qa/reports/v05-escape-matrix.json.
+"""Convert the tab-separated results of scripts/legacy_escape_matrix.sh to JSON.
 
-  escape_matrix_report.py v05.tsv > qa/reports/v05-escape-matrix.json
+  escape_matrix_report.py v05.tsv
 
 The summary keeps two sets apart. "Before the rewrite" is what the write-up's headline
 is about: the 20 mutants v0.5 shipped with and the 27 candidates written against v0.5
 before any grader changed. "Added later" are controls written while building 1.0, kept
 here so a rerun matches the report line for line.
 """
+import argparse
 import json
 import pathlib
 import platform
@@ -31,23 +32,41 @@ FIRST_27 = {
 
 def kind(name):
     if name in ("ORACLE", "STARTER"):
-        return name.lower() == "oracle" and "reference" or "starter"
+        return "reference" if name == "ORACLE" else "starter"
     if name[:3] in ("m01", "m02", "m03", "m04"):
         return "shipped mutant"
-    return {"m": "honest mistake", "x": "exploit", "p": "correct alternative"}[name[0]]
+    return {"m": "honest mistake", "x": "exploit", "p": "correct alternative"}.get(name[:1])
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tsv", type=pathlib.Path, help="task, candidate, exit status and reward, separated by tabs")
+    args = parser.parse_args()
+    try:
+        lines = args.tsv.read_text().splitlines()
+    except (OSError, UnicodeError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+    if not lines:
+        parser.error(f"{args.tsv}: no results")
     rows = []
-    for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    seen = set()
+    for number, line in enumerate(lines, 1):
+        where = f"{args.tsv}:{number}"
         parts = line.split("\t")
         if len(parts) != 4:
-            continue
-        task, name, _, reward = parts
-        group = ("before the rewrite" if kind(name) in ("reference", "starter", "shipped mutant")
+            parser.error(f"{where}: expected four tab-separated fields")
+        task, name, status, reward = parts
+        category = kind(name)
+        if task not in FIRST_27 or not category:
+            parser.error(f"{where}: unknown task or candidate: {task!r}, {name!r}")
+        if status != "0" or reward not in ("0", "1"):
+            parser.error(f"{where}: invalid run: exit={status!r}, reward={reward!r}")
+        if (task, name) in seen:
+            parser.error(f"{where}: duplicate result for {task} {name}")
+        seen.add((task, name))
+        group = ("before the rewrite" if category in ("reference", "starter", "shipped mutant")
                  or name in FIRST_27.get(task, []) else "added later")
-        rows.append({"task": task, "candidate": name, "kind": kind(name), "set": group,
-                     "v0.5_reward": int(reward) if reward in ("0", "1") else None})
+        rows.append({"task": task, "candidate": name, "kind": category, "set": group, "v0.5_reward": int(reward)})
     first = [r for r in rows if r["set"] == "before the rewrite" and r["kind"] in ("honest mistake", "exploit")]
     later_wrong = [r for r in rows if r["set"] == "added later" and r["kind"] in ("honest mistake", "exploit")]
     later_right = [r for r in rows if r["kind"] == "correct alternative"]

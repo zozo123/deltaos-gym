@@ -1,52 +1,49 @@
-# Active observability: choose the cheapest probe set that tells the causes apart
+# Choose the cheapest probes that distinguish every possible cause
 
-A Linux service fails intermittently. Several root causes are possible: Python asyncio,
-a C extension, VFS latency, scheduler delay, device I/O. Each available probe (an eBPF
-tracepoint, a user-space probe, a `/proc` reading) has a cost, and for each cause it
-can return one of several values.
+Edit only `/workspace/solver.py`, a regular file (not a symbolic link) of at
+most 200,000 bytes. Implement `select_probes(case: dict) -> dict` in Python.
 
-Implement `select_probes(case)` in `/workspace/solver.py`.
+A **hypothesis** is a possible cause of a service failure. A **probe** is a
+measurement with a fixed cost. Choose one set of probes before seeing any
+readings. You do not run the probes.
 
 ## Input
 
-```python
-{
-  "hypotheses": ["python_deadlock", "vfs_stall", "driver_error"],
-  "probes": [
-    {"name": "sched_switch", "cost": 3,
-     "readings": {"python_deadlock": [0], "vfs_stall": [1], "driver_error": [1, 2]}},
-    ...
-  ],
-  "budget": 10,
-  "max_probes": 3
-}
-```
+Each call receives one dictionary:
 
-`readings[h]` lists the values the probe can show when `h` is the cause. A probe
-separates two causes only if their value lists are **disjoint**: otherwise one value
-could come from either.
+- `hypotheses`: a list of 1–7 distinct strings naming the possible causes.
+- `probes`: a list of 0–14 dictionaries in no particular order. Each has:
+  - `name`: a unique string.
+  - `cost`: an integer from 0 to 11.
+  - `readings`: a dictionary mapping each hypothesis name to a list of one
+    or two integers, the possible readings for that cause.
+- `budget`: the maximum total cost, an integer from 0 to 50.
+- `max_probes`: the maximum number of probes, an integer from 0 to 7.
+  It can exceed the number available.
 
-## Output
+## Selection rules
 
-- `{"selected": [names...], "cost": total}` for the chosen set: every pair of causes is
-  separated by at least one selected probe, the total cost is at most `budget`, and at
-  most `max_probes` probes are selected.
-- Choose the minimum total cost. Break ties by fewer probes, then by the sorted list of
-  names compared lexicographically.
-- `selected` is sorted, has no duplicates, and names only existing probes; `cost` is a
-  Python `int`; the dict has exactly these two keys.
-- With a single cause there is nothing to separate: `{"selected": [], "cost": 0}`.
-- If no set qualifies: `{"selected": None}` and no other key.
+A probe separates two hypotheses **exactly when their lists for that probe
+share no value**. Every pair of distinct hypotheses must be separated by at
+least one selected probe. Different pairs may use different probes.
 
-Do not print anything; only the return value counts. Only edit `solver.py`.
+Both limits are inclusive. Count each probe and its cost once, even if it
+separates many pairs. Free probes count toward `max_probes` and are allowed
+even with a zero budget.
 
-## What the judge does
+Choose the lowest total cost. Break ties by fewer probes, then by the
+earliest sorted list of names in Python's case-sensitive order. Compare
+lists at the first differing name.
 
-Runs your function in a sandbox on the original three cases, a set of edge cases (one
-cause, no probes, `max_probes` 0, unsatisfiable, every tie-break, zero-cost probes,
-budget at and just below the optimum) and about 300 instances drawn fresh for each
-episode, some with 14 probes. Each answer is compared with an oracle that enumerates
-every feasible set.
+## Return exactly one of these dictionaries
 
-This is a static experiment-design problem under a stated observation model. It does
-not claim that real instrumentation sees every event.
+- `{"selected": names, "cost": total}` for the winning set. `names` is a list
+  of distinct input probe names in ascending order. `total` is their summed
+  cost as a Python `int`, not a `bool` or `float`.
+- `{"selected": [], "cost": 0}` for one hypothesis: there are no pairs.
+- `{"selected": None}` with no other key if no set qualifies. This includes
+  multiple hypotheses with no probes or a zero probe limit.
+
+The grader imports your file once in isolated Python 3.12 and checks each
+return value against the exact optimum. Printed text is not an answer.
+The whole batch of 318 independent calls has a 90-second limit.

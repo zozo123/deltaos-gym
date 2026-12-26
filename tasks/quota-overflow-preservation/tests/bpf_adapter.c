@@ -6,12 +6,23 @@
  *              one case passed in its context
  * charge() is made static here so the verifier checks it in context, with the
  * pointer it is really given (a map value or the stack). */
+/* Check the candidate against the actual interface in one translation unit.
+ * A prior static declaration gives charge internal linkage without rewriting
+ * its tokens. Keep header macros out of the preprocessed candidate. */
+struct budget;
+static int charge(struct budget *, unsigned long long);
+#include "candidate.i"
+
+_Static_assert(sizeof(struct budget) == 16 &&
+               __builtin_offsetof(struct budget, remaining) == 0 &&
+               __builtin_offsetof(struct budget, total) == 8, "wrong budget layout");
+_Static_assert(__builtin_types_compatible_p(__typeof__(((struct budget *)0)->remaining), unsigned long long) &&
+               __builtin_types_compatible_p(__typeof__(((struct budget *)0)->total), unsigned long long),
+               "budget counters must be unsigned long long");
+
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
-
-#define charge static charge
-#include "candidate.i"
-#undef charge
+#include "case_io.h"
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -31,14 +42,9 @@ int quota_xdp(struct xdp_md *ctx) {
     __u32 key = 0;
     struct budget *b = bpf_map_lookup_elem(&quota_state, &key);
     if (!b) return XDP_ABORTED;
-    return charge(b, amount) ? XDP_PASS : XDP_DROP;
+    int ret = charge(b, amount);
+    return ret == 1 ? XDP_PASS : ret == 0 ? XDP_DROP : XDP_ABORTED;
 }
-
-struct quota_case {
-    __u64 remaining, total, amount;
-    __s32 ret;
-    __u32 pad;
-};
 
 SEC("syscall")
 int run_case(struct quota_case *c) {

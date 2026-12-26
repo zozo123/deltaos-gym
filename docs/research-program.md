@@ -1,66 +1,68 @@
-# Research program and falsifiable claims
+# Research program
 
-## Main hypothesis
+## Hypothesis
 
-Training on counterfactual, independently verified behavior-delta tasks
-improves held-out *causal systems engineering* more than training on ordinary
-code-generation tasks with matched compute and feedback budgets.
+Can agents learn to diagnose a fault, change only the faulty behavior and
+preserve everything else? We propose comparing two kinds of training with
+the same limits on computing time, feedback and retries:
 
-The strongest intervention is not simply adding kernel diagnostics. It is
-letting the agent choose instrumentation, discover what observations are
-insufficient, design a distinguishing experiment, and preserve invariants
-while altering the necessary behavior.
+- ordinary code generation;
+- tasks that pair a required change with checks for behavior that must stay
+  the same. For example, allow one new destination for a specific user
+  without dropping existing permissions or granting any other access.
 
-## Research tracks and benchmark task families
+The prediction is that the second group will solve more **held-out tasks**:
+tasks built from templates excluded from training, not just familiar tasks
+with new random inputs. The [v1.0.0 report](../qa/reports/release-report.json)
+tests graders on supplied submissions. It contains no agent solve rates.
 
-| Track | What must be demonstrated | Failure to guard against |
-|---|---|---|
-| Active observation | Choose low-cost eBPF/Python/C probes that distinguish plausible causes | Probe selection overfits a misleading trace |
-| Kernel/userland boundaries | Preserve authorized fd capabilities while removing inherited secrets | `FD_CLOEXEC`, hidden or duped fd, no-op exec |
-| Crash correctness | All modeled crash cuts retain complete old/new values | premature success, partial writes, unsynced rename |
-| Runtime policy | Permit only intended BPF/cgroup behavior | overly broad CIDR, state mutation, wrong endianness |
-| Counterfactual migration | Show bounded semantic parity between eBPF, LKM, and Windows implementations | confusing similar traces with equivalent semantics |
+## Research tracks
 
-## Evaluation ablation
+| Question | Existing tasks |
+|---|---|
+| Which measurements distinguish possible causes at the lowest cost? | [Probe design](../tasks/probe-design/instruction.md) asks for one set of measurements. The [diagnosis environment](../gym_runtime/README.md) lets the agent choose the next measurement after seeing a result. Both use simulated readings. |
+| Can a worker receive only the access it needs? | The [launcher](../tasks/fd-capability-boundary/instruction.md) must pass one authorized open file without leaking other handles or changing the caller's handles. |
+| What survives a crash? | The [publish task](../tasks/vfs-crash-atomicity/instruction.md) models writes that accept only part of the data, interruptions and errors. A crash must leave the complete old or new file. |
+| Can a policy change preserve earlier decisions and state? | The [connection](../tasks/egress-policy-delta/instruction.md) and [quota](../tasks/quota-overflow-preservation/instruction.md) tasks check decisions and updates. The [detector](shirudo.md) records matches rather than blocking calls. |
 
-A. Standard code agent: compile + public tests.
+A further proposal is to compare implementations across Linux BPF programs
+(small programs run by the kernel), loadable kernel modules and Windows.
+Matching a few recorded events would not show that they agree on all inputs.
 
-B. A + controlled kernel and userland observations (with loss accounting).
+## Proposed experiment
 
-C. B + independent oracle, adversarial counterexamples and replay.
+Add one source of feedback at a time and measure its effect:
 
-D. C + symbolic/model-checking feedback for formally modeled fragments.
+- Give the agent a compiler and public tests.
+- Add measurements from the application and kernel. Track missed events and
+   the cost of collecting them.
+- Add an independent calculation of the expected result, examples of failures
+   and a way to replay them.
+- Add feedback from proofs and exhaustive checks where a model exists.
 
-Require held-out **task templates** and a repeated-attempt budget, not merely
-new random seeds. Report solve rate, false-positive certification, legitimate
-solution acceptance, grader CPU, wall clock, instrumentation perturbation,
-proof coverage, and abstention accuracy.
+Report the solve rate (fraction of attempts that pass) by task and attempt
+number. Count wrong submissions accepted and correct ones rejected. Measure
+processor time, elapsed time and how much taking measurements changes the system's
+behavior. State which claims have proofs and how often agents correctly
+abstain when the measurements cannot settle the question.
 
-## Targets for a calibrated benchmark
+Before comparing agents, check each grader with the reference, the unchanged
+starter, independent mistakes and correct alternatives. Repeat trials with
+different random inputs. Report the budget and number of attempts alongside
+each solve rate.
 
-These are design targets, not results.
+## Claims to test
 
-- Every reference accepted and every no-op rejected; at least four independent wrong
-  solutions and two correct alternatives per task, on at least three seeds.
-- At least three runs per task per model before quoting a solve rate.
-- Hard tasks aimed at a first-attempt solve rate between 5% and 30% under a stated budget.
+- **Are the observations sufficient?** If two states look identical to a
+  grader but only one satisfies the contract, a grader that always gives the
+  same answer for the same observations cannot classify both correctly.
+- **Does a pass imply correctness?** Within a specified model, check whether
+  every accepted state satisfies the contract. One accepted violation disproves
+  the claim.
+- **What stayed the same?** Check the new behavior on the intended inputs.
+  For protected inputs, compare the old and new results. Say whether the
+  comparison covers every modeled input or only a sample.
 
-## Theorems worth attempting
-
-Observation sufficiency: for a bounded model S, a deterministic verifier of
-property G based only on observation O cannot separate true/false states when
-there exist s1,s2 with O(s1)=O(s2) and G(s1)!=G(s2).
-
-Reward soundness: for a formally specified model M, show that
-V(O(s))=1 implies G(s)=1 for all s in M. Failure gives a counterexample;
-proof applies only to M and the chosen O and G.
-
-Delta preservation: for intended workloads T, show the patched implementation
-satisfies G; for protected workloads U, prove or measure bounded observational
-parity O(P_new,w) equivalent to O(P_old,w).
-
-## Stop criteria
-
-Stop or change direction if trained agents gain no held-out transfer, grader
-false-positive rates remain high despite adversarial work, measurement cost
-exceeds benefit, or the specification cannot be independently validated.
+Stop or revise the experiment if training gives no improvement on held-out
+tasks, graders keep accepting wrong answers, measurement costs outweigh the
+benefit, or the contract cannot be checked independently.

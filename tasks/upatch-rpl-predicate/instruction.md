@@ -1,46 +1,58 @@
-# Write the predicate of a kernel-bug detector
+# Decide which routing headers the kernel fix rejects
 
-This task follows the example in shirudo's tutorial
-[From a kernel fix to a upatch](https://docs.shirudo.dev/upatches/learn/kernel-fix-tutorial.html),
-which turns an upstream kernel fix into a BPF detector ("upatch"). This gym is not
-affiliated with shirudo; the facts below are the tutorial's.
-
-**The bug (CVE-2026-63984).** `ipv6_rpl_srh_rcv()` derives `n` from a received IPv6 RPL
-routing header and calls `ipv6_rpl_srh_decompress()`, which stores `((n + 1) * 16) >> 3`
-in an 8-bit header length. From `n = 127` on the value no longer fits, and the routing
-header of the forwarded packet is corrupted. The fix changes one bound in
-`ipv6_rpl_srh_rcv()` from `(n + 1) > 255` to `(n + 1) > 127`.
-
-**The detector.** An `fentry` program on `ipv6_rpl_srh_decompress()` (whose fourth
-argument is `unsigned char n`) counts every call, and counts separately the calls the
-fix rejects. You write the part that decides which calls those are.
-
-Edit only `/workspace/rpl_predicate.c`. Keep the signature:
+Edit only `/workspace/rpl_predicate.c`, a regular file (not a symbolic link)
+of at most 200,000 bytes. Keep this function callable from other C files:
 
 ```c
 int rpl_fix_rejects(unsigned char n);
 ```
 
-Return `1` exactly for the values of `n` the fix rejects, `0` for all others. The
-current version is wrong for one value.
+A Linux BPF program (code that runs in the kernel) watches calls to
+`ipv6_rpl_srh_decompress`, which expands a routing header. You supply
+only the predicate: the function that classifies each call by its fourth
+argument, `n`. The program handles counting.
 
-## Rules for the source
+## Required result
 
-The judge proves and tests this file natively, and the kernel runs it as BPF. So that
-both are the same program, the file must be plain integer C: integer types, constants,
-operators, `if`/`switch` and functions you define; no `sizeof`, floating point, arrays,
-string literals, address-of (`&x`), function names used as values, inline assembly,
-builtins, attributes, pragmas, `extern` declarations or writable `static` state; no
-undefined behaviour.
+The expanded list contains one address plus `n` more. Each address occupies
+16 bytes. The header records the list's length in **units of 8 bytes** in
+an unsigned 8-bit field (values 0 through 255).
 
-## What the judge does
+Return exactly `1` if the full length in those units cannot fit in the
+field (the fix rejects the call), or `0` if it fits. Use the mathematical
+length for every `n` from 0 through 255, regardless of what an older kernel
+would have accepted.
 
-- Compiles the detector for BPF with your predicate inside.
-- Proves with CBMC that the predicate equals the fix's bound for every `n`, and runs
-  all 256 values natively.
-- In a disposable VM with the kernel tier on: loads the detector (the kernel verifier
-  decides), attaches it to `ipv6_rpl_srh_decompress()`, and has the kernel evaluate the
-  compiled predicate for all 256 values. It never sends an RPL packet: on a kernel
-  without the fix that would run the vulnerable code.
+## C restrictions
 
-This is a warm-up task. The point is the evidence a detector should come with.
+The grader expands includes and macros for BPF once. The entire result must
+compile with Clang for BPF and GCC for the host in C11 mode.
+
+- Use standard integers up to 64 bits, integer expressions, branches, loops
+  and direct calls to functions defined here. No `extern`, library calls,
+  startup or shutdown routines, thread-local data or writable global or
+  `static` variables.
+- No structures, unions, arrays, subscripts, string literals, taking addresses,
+  function names as values or `...` parameters.
+- No floating point, complex numbers, `__int128`, `_BitInt`, `volatile`, `_Atomic`,
+  `goto`, `sizeof`, `_Generic`, `typeof`, `__auto_type`, `_Alignof`, `_Alignas` or
+  alternate spellings of these.
+- No assembly, attributes, compiler built-ins, `__extension__`, `__label__` or
+  directives left after expansion (including pragmas). Do not start a name with
+  `__builtin`, `__sync`, `__atomic`, `__c11`, `__CPROVER` or `__opencl`.
+
+Do not use operations with undefined behavior (no guarantees under C).
+CBMC, the C Bounded Model Checker, checks bounds, pointers, division by zero,
+signed overflow and invalid shifts. Loops must pass CBMC's termination
+check at `--unwind 16`. The proof has a 180-second limit.
+
+## Grading
+
+CBMC must prove the result for every input. The host build also runs all
+256 values. Optional kernel checks evaluate all 256 values in a BPF test
+program. The grader loads and attaches the detector at function entry only
+if the kernel's type information identifies the target function. It sends
+no routing packets.
+
+Based on shirudo's tutorial *From a kernel fix to a upatch* (CVE-2026-63984).
+This task is not affiliated with shirudo.

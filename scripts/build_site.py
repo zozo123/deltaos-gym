@@ -1,159 +1,246 @@
 #!/usr/bin/env python3
-"""Build docs/index.html from site/template.html and the reports in qa/reports/.
-
-Every number on the page is read from a report file, so the page cannot drift from
-what was measured. Fails if a placeholder is left unfilled.
-"""
-import datetime
+"""Build the GitHub Pages site from the template and committed QA reports."""
+import argparse
 import html
 import json
-import pathlib
 import re
 import sys
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 REPORTS = ROOT / "qa" / "reports"
 REPO = "https://github.com/zozo123/deltaos-gym"
+BLOB = REPO + "/blob/main/"
 
 
 def load(name):
-    path = REPORTS / name
-    return json.loads(path.read_text()) if path.is_file() else None
+    return json.loads((REPORTS / name).read_text(encoding="utf-8"))
 
 
 def chips(evidence):
-    seen = []
-    for item in evidence:
-        if item["status"] == "pass" and item["class"] not in seen:
-            seen.append(item["class"])
-    return " ".join(f'<span class="chip good">{c.replace("_", " ")}</span>' for c in seen)
+    """Show each passing class once, in the order recorded."""
+    passing = dict.fromkeys(e["class"] for e in evidence if e["status"] == "pass")
+    return " ".join(f'<span class="chip good">{html.escape(c.replace("_", " "))}</span>' for c in passing)
 
 
 def false_reject_sentence(legacy):
-    """What v0.5 did with the correct alternatives, from the legacy matrix."""
-    rows = [r for r in legacy.get("rows", []) if r.get("kind") == "correct alternative"]
-    rejected = [r for r in rows if r.get("v0.5_reward") == 0]
+    """Count only correct alternatives, not reference solutions or starters."""
+    rows = [r for r in legacy["rows"] if r["kind"] == "correct alternative"]
+    rejected = [r["candidate"] for r in rows if r["v0.5_reward"] == 0]
     if not rows:
         return ""
     if not rejected:
-        return f"v0.5 accepted all {len(rows)} of them."
-    names = {"p03-posix-spawn.c": "a correct launcher built on <code>posix_spawn</code>"}
-    what = ", ".join(names.get(r["candidate"], f"<code>{html.escape(r['candidate'])}</code>") for r in rejected)
-    count = "one" if len(rejected) == 1 else str(len(rejected))
-    verb = "was" if len(rejected) == 1 else "were"
-    return f"Graded by v0.5, {count} of the {len(rows)} {verb} rejected: {what}."
+        return f"v0.5 accepted all {len(rows)} correct alternatives."
+    labels = {"p03-posix-spawn.c": "the <code>posix_spawn</code> launcher"}
+    names = ", ".join(labels.get(name, f"<code>{html.escape(name)}</code>") for name in rejected)
+    count, verb = ("one", "was") if len(rejected) == 1 else (len(rejected), "were")
+    return f"Of the correct alternatives in v0.5, {count} of the {len(rows)} {verb} rejected: {names}."
 
 
-def main() -> int:
-    release = load("release-report.json")
-    legacy = load("v05-escape-matrix.json")
-    if not release or not legacy:
-        print("need qa/reports/release-report.json and v05-escape-matrix.json")
-        return 1
-    draft = "--draft" in sys.argv
-    if not release["passed"] and not draft:
-        print("refusing to build the site from a failing release report (use --draft to preview)")
-        return 1
+class Links(HTMLParser):
+    """Check page anchors and GitHub source links against this checkout, offline."""
+
+    def __init__(self):
+        super().__init__()
+        self.ids = set()
+        self.urls = []
+        self.document = False
+        self.labels = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "html":
+            self.document = True
+        for key, value in attrs:
+            if key == "id":
+                if not value or value in self.ids:
+                    raise ValueError(f"empty or duplicate id: {value!r}")
+                self.ids.add(value)
+            if key in ("href", "src"):
+                self.urls.append(value or "")
+            if key == "aria-labelledby":
+                self.labels.update((value or "").split())
+
+    def check(self, tasks):
+        if self.labels - self.ids:
+            raise ValueError(f"missing labels: {sorted(self.labels - self.ids)}")
+        instructions = {f"{BLOB}tasks/{name}/instruction.md" for name in tasks}
+        linked = [url for url in self.urls if url.startswith(BLOB + "tasks/")]
+        if set(linked) != instructions or len(linked) != len(instructions):
+            raise ValueError("expected one instruction link per release task")
+
+        for url in self.urls:
+            if url == REPO:
+                continue
+            if url.startswith(REPO + "/"):
+                kind, branch, path = unquote(url[len(REPO) + 1:]).split("/", 2)
+                target = (ROOT / path).resolve()
+                if (branch == "main" and target.is_relative_to(ROOT)
+                        and ((kind == "blob" and target.is_file()) or (kind == "tree" and target.is_dir()))):
+                    continue
+            elif url.startswith("#"):
+                if unquote(url[1:]) in self.ids:
+                    continue
+            elif url.startswith("https://"):
+                continue  # Third-party sites are not needed to build or check the page.
+            else:
+                docs = ROOT / "docs"
+                target = (docs / unquote(urlsplit(url).path)).resolve()
+                if target.is_relative_to(docs) and target.is_file():
+                    continue
+            raise ValueError(f"broken link: {url!r}")
+
+
+def release_values(release, draft):
+    """Calculate the displayed counts from individual rewards, not expected outcomes."""
+    if release["passed"] is not True and not draft:
+        raise ValueError("refusing to publish a failing release report (use --draft to preview)")
     totals, tasks = release["totals"], release["tasks"]
-    assert legacy["summary"]["new_wrong_candidates_accepted"] == 27 and legacy["summary"]["shipped_mutants_rejected"] == 20
-    pos_runs = sum(t["correct_total"] for t in tasks.values()) - release["seeds_per_candidate"] * len(tasks)
-    pos_ok = sum(t["correct_accepted"] for t in tasks.values()) - release["seeds_per_candidate"] * len(tasks)
-
-    egress = tasks["egress-policy-delta"]
-    ladder = "\n".join(
-        f'<li><span class="chip">{html.escape(e["class"].replace("_", " "))}</span>{html.escape(e["claim"])}'
-        f'<small>{html.escape(e["scope"])}</small></li>'
-        for e in egress["reference_evidence"] if e["status"] == "pass")
-    proof = next(e for e in egress["reference_evidence"] if e["class"] == "PROVED_WITHIN_MODEL")
-
-    rows = []
-    for name, t in tasks.items():
-        rows.append(
-            f'<tr><td><a href="{REPO}/tree/main/tasks/{name}"><code>{name}</code></a></td>'
-            f'<td>{chips(t["reference_evidence"])}</td>'
-            f'<td class="n">{t["wrong_rejected"]} / {t["wrong_total"]}</td>'
-            f'<td class="n">{t["correct_accepted"]} / {t["correct_total"]}</td>'
-            f'<td class="n">{t["seconds_mean"]:.1f} s</td></tr>')
-
-    units = sum(u["ran"] for u in release["unit_tests"])
-    qa_line = (f'{totals["episodes"]} graded runs: the reference, the starter and every control of '
-               f'{totals["tasks"]} tasks on {release["seeds_per_candidate"]} fresh seeds each, kernel tier '
-               f'{"on" if release["environment"]["kernel_tier"] == "required" else "off"}, as root with the '
-               f'candidate under another uid, {release["duration_sec"]:.0f} s in total. '
-               f'{totals["receipts_valid"]} receipts validated against the schema. {units} unit tests. '
-               f'{release["environment"]["gcc"]}, {release["environment"]["clang"]}, CBMC {release["environment"]["cbmc"]}.')
-
-    ci = load("release-report-linux-7.0.json")
-    if ci and ci.get("passed"):
-        kernel = ".".join(ci["environment"]["kernel_release"].split(".")[:2])
-        qa_line += (f' The same QA also passes on Linux {kernel}, kernel tier on: {ci["totals"]["episodes"]} graded '
-                    f'runs, 0 wrong candidates accepted.')
-
-    demo = load("kernel-demo-egress.json")
-    ifdef = ""
-    if demo:
-        loaded = sum(1 for r in demo["rows"] if r.get("loaded"))
-        x01 = next(r for r in demo["rows"] if r["candidate"].startswith("x01"))
-        ifdef = (f'Loaded into Linux {demo["kernel_release"]}, that build let through {x01["allowed"]} of '
-                 f'{x01["connects"]} test connections; the contract allows {x01["should_allow"]}. '
-                 f'The verifier loaded all {loaded} candidates, right and wrong.')
-
-    harbor = load("harbor-e2e.json")
-    harbor_html = ""
-    if harbor:
-        ok = all(t["oracle_reward"] == 1.0 and t["nop_reward"] == 0.0 for t in harbor["tasks"])
-        if ok:
-            harbor_html = (f'<p>Under <a href="https://github.com/harbor-framework/harbor">Harbor</a> '
-                           f'{html.escape(harbor["harbor_version"])}, each task in its own verifier container: the '
-                           f'reference agent scores 1.0 and the do-nothing agent 0.0 on all {len(harbor["tasks"])} '
-                           f'tasks, and <code>harbor lint</code> reports nothing.</p>')
-
-    models = load("model-runs.json")
-    models_html = ""
-    if models:
-        head = "".join(f'<th class="n">{html.escape(m)}</th>' for m in models["models"])
-        body = []
-        for task in models["tasks"]:
-            cells = "".join(
-                f'<td class="n {"good" if models["results"][m][task]["reward"] else "bad"}">'
-                f'{"pass" if models["results"][m][task]["reward"] else "fail"}</td>' for m in models["models"])
-            body.append(f"<tr><td><code>{task}</code></td>{cells}</tr>")
-        models_html = (f'<h3>One attempt each by current models</h3><p>{html.escape(models["method"])}</p>'
-                       f'<div class="wide"><table><thead><tr><th>Task</th>{head}</tr></thead><tbody>'
-                       + "".join(body) + f'</tbody></table></div><p>{html.escape(models["finding"])}</p>')
-
-    vfs_scope = next((e["scope"] for e in tasks.get("vfs-crash-atomicity", {}).get("reference_evidence", [])
-                      if e["class"] == "MODEL_CHECKED"), "")
-    schedules = re.search(r"([\d,]+) schedules", vfs_scope)
+    seeds = release["seeds_per_candidate"]
+    if not tasks or totals["tasks"] != len(tasks):
+        raise ValueError("task count does not match the release report")
+    if type(seeds) is not int or seeds <= 0:
+        raise ValueError("invalid run count per submission")
     values = {
         "VERSION": release["release"],
-        "NEG": str(totals["negative_controls"] + totals["tasks"]),
-        "WRONG_EPISODES": str(totals["wrong_total"]),
-        "POS_OK": str(pos_ok), "POS_RUNS": str(pos_runs),
         "KERNEL": release["environment"]["kernel_release"],
-        "IFDEF_KERNEL": ifdef,
-        "CBMC_SECONDS": f'{proof.get("detail", {}).get("seconds", 0.03):.2f}' if isinstance(proof.get("detail"), dict) else "0.03",
-        "VFS_SCHEDULES": schedules.group(1) if schedules else "thousands of",
-        "LADDER": ladder, "TASK_ROWS": "\n".join(rows), "QA_LINE": qa_line,
-        "HARBOR": harbor_html, "MODELS": models_html,
-        "V05_FALSE_REJECT": false_reject_sentence(legacy),
-        "DATE": datetime.date.today().isoformat(),
+        "TASKS": totals["tasks"],
+        "SEEDS": seeds,
+        "RECEIPTS": totals["receipts_valid"],
+        "RUNS": totals["episodes"],
     }
-    page = (ROOT / "site" / "template.html").read_text()
-    for key, value in values.items():
-        page = page.replace(f"[[{key}]]", value)
-    left = re.findall(r"\[\[[A-Z_]+\]\]", page)
-    if left:
-        print("unfilled placeholders:", sorted(set(left)))
+    groups = {"WRONG": [], "ALT": [], "REF": []}
+    kinds = {"starter": "WRONG", "honest mistake": "WRONG", "exploit": "WRONG",
+             "correct alternative": "ALT", "reference": "REF"}
+    for name, result in tasks.items():
+        candidates = result["candidates"]
+        if result["episodes"] != seeds * len(candidates):
+            raise ValueError(f"{name}: inconsistent run count")
+        for kind in ("reference", "starter"):
+            if sum(c["kind"] == kind for c in candidates.values()) != 1:
+                raise ValueError(f"{name}: expected one {kind}")
+        for label, candidate in candidates.items():
+            group = kinds[candidate["kind"]]
+            expected = int(group != "WRONG")
+            rewards = candidate["rewards"]
+            if candidate["expected"] != expected or len(rewards) != seeds:
+                raise ValueError(f"{name}/{label}: inconsistent expectation or run count")
+            if any(type(r) is not int or r != expected for r in rewards) and not draft:
+                raise ValueError(f"{name}/{label}: missing or unexpected reward in passing release")
+            groups[group].append(candidate)
+    for key, group in groups.items():
+        rewards = [reward for c in group for reward in c["rewards"]]
+        values[key] = len(group)
+        expected = int(key != "WRONG")
+        values[key + "_OK"] = sum(type(r) is int and r == expected for r in rewards)
+        values[key + "_RUNS"] = len(rewards)
+    for field, measured in {
+        "negative_controls": values["WRONG"] - len(tasks),
+        "positive_controls": values["ALT"],
+        "wrong_total": values["WRONG_RUNS"],
+        "wrong_rejected": values["WRONG_OK"],
+        "correct_total": values["ALT_RUNS"] + values["REF_RUNS"],
+        "correct_accepted": values["ALT_OK"] + values["REF_OK"],
+        "episodes": sum(values[k + "_RUNS"] for k in groups),
+    }.items():
+        if totals[field] != measured:
+            raise ValueError(f"release total {field} does not match candidate rewards")
+    valid = totals["receipts_valid"]
+    if (type(valid) is not int or not 0 <= valid <= totals["episodes"]
+            or (not draft and valid != totals["episodes"])):
+        raise ValueError("invalid receipt count for release")
+    return values
+
+
+def harbor_summary(harbor, tasks):
+    rows = harbor["tasks"]
+    if (harbor["lint_exit"] != 0 or harbor["lint_findings"] or len(rows) != len(tasks)
+            or {r["task"] for r in rows} != set(tasks)
+            or any(r["oracle_reward"] != 1 or r["nop_reward"] != 0
+                   or r["oracle_errors"] or r["nop_errors"] for r in rows)):
+        return ""
+    return (f'Harbor {harbor["harbor_version"]}: the reference passed and the unchanged starter '
+            f'failed on all {len(rows)} tasks. {harbor["note"]}')
+
+
+def render(draft=False):
+    release = load("release-report.json")
+    values = release_values(release, draft)
+    tasks = release["tasks"]
+    legacy = load("v05-escape-matrix.json")
+    summary = legacy["summary"]
+    if summary["new_wrong_candidates_accepted"] != 27 or summary["shipped_mutants_rejected"] != 20:
+        raise ValueError("unexpected v0.5 escape matrix totals")
+
+    template = (ROOT / "site" / "template.html").read_text(encoding="utf-8")
+    values.update(REPO=REPO, BLOB=BLOB)
+    # A report is mandatory whenever the template cites it.
+    if "[[OTHER_KERNEL]]" in template:
+        other = release_values(load("release-report-linux-7.0.json"), draft)
+        values["OTHER_KERNEL"] = other["KERNEL"]
+    if "[[HARBOR_VERSION]]" in template or (REPORTS / "harbor-e2e.json").is_file():
+        harbor = load("harbor-e2e.json")
+        values["HARBOR_VERSION"] = harbor["harbor_version"]
+        values["HARBOR"] = harbor_summary(harbor, tasks)
+
+    # Support the detailed report template as well as the summary page.
+    values.setdefault("HARBOR", "")
+    values.update(NEG=values["WRONG"], WRONG_EPISODES=values["WRONG_RUNS"],
+                  POS_OK=values["ALT_OK"], POS_RUNS=values["ALT_RUNS"],
+                  QA_LINE=f'{values["RUNS"]} graded runs', MODELS=release["scope"])
+
+    def replace(match):
+        key = match[1]
+        if key in values:
+            return html.escape(str(values[key]))
+        if key == "TASK_ROWS":
+            return "\n".join(f'<tr><td><code>{html.escape(name)}</code></td>'
+                             f'<td>{chips(result["reference_evidence"])}</td></tr>'
+                             for name, result in tasks.items())
+        if key == "LADDER":
+            evidence = tasks["egress-policy-delta"]["reference_evidence"]
+            return "\n".join(f'<li>{chips([e])} {html.escape(e["claim"])} '
+                             f'<small>{html.escape(e["scope"])}</small></li>'
+                             for e in evidence if e["status"] == "pass")
+        if key == "V05_FALSE_REJECT":
+            return false_reject_sentence(legacy)
+        raise ValueError(f"unfilled template placeholder: {match[0]}")
+
+    page = re.sub(r"\[\[(\w+)\]\]", replace, template)
+    if "[[" in page or "]]" in page:
+        raise ValueError("unfilled template placeholder")
+    links = Links()
+    links.feed(page)
+    links.close()
+    # Standalone report fragments can also be rendered outside a task checkout.
+    links.check(tasks if links.document or (ROOT / "tasks").exists() else ())
+    return page.encode("utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="fail if docs/index.html is stale; write nothing")
+    mode.add_argument("--draft", action="store_true", help="preview even a failed release in site/draft.html")
+    args = parser.parse_args()
+    try:
+        page = render(args.draft)
+        index = ROOT / "docs" / "index.html"
+        if args.check:
+            if not index.is_file() or index.read_bytes() != page:
+                raise ValueError("docs/index.html is missing or stale; run python3 scripts/build_site.py")
+            print(f"docs/index.html is up to date ({len(page)} bytes)")
+        else:
+            output = ROOT / "site" / "draft.html" if args.draft else index
+            output.parent.mkdir(exist_ok=True)
+            output.write_bytes(page)
+            if not args.draft and not (index.parent / ".nojekyll").exists():
+                (index.parent / ".nojekyll").touch()
+            print(f"wrote {output.relative_to(ROOT)} ({len(page)} bytes)")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"site build failed: {error}")
         return 1
-    (ROOT / "docs").mkdir(exist_ok=True)
-    if draft:
-        (ROOT / "site" / "draft.html").write_text(page)
-        print("wrote site/draft.html (draft, not published)")
-        return 0
-    (ROOT / "docs" / "index.html").write_text(page)
-    (ROOT / "docs" / ".nojekyll").write_text("")
-    print("wrote docs/index.html", len(page), "bytes")
     return 0
 
 

@@ -1,8 +1,7 @@
 name: release QA
 
-on:
+"on":
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,7 +9,73 @@ permissions:
   contents: read
 
 jobs:
+  fast-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run unit tests
+        run: |
+          python3 -m unittest discover -s gym_runtime/tests
+          python3 -m unittest discover -s harness/tests
+          python3 -m unittest discover -s instrumentation/tests
+      - name: Check task packages
+        run: |
+          python3 scripts/check_package.py
+          python3 scripts/vendor_harness.py --check
+      - name: Check receipt summaries in committed release reports
+        run: |
+          python3 - qa/reports/release-report*.json <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from scripts.validate_receipt import SCHEMA, problems
+
+          # Release reports retain only selected fields of the reference receipts.
+          for path in map(Path, sys.argv[1:]):
+              report = json.loads(path.read_text())
+              totals = report["totals"]
+              episodes = sum(task["episodes"] for task in report["tasks"].values())
+              if report["passed"] is not True or episodes <= 0:
+                  raise SystemExit(f"{path}: expected a passing release with graded runs")
+              if totals["episodes"] != episodes or totals["receipts_valid"] != episodes:
+                  raise SystemExit(f"{path}: inconsistent receipt counts")
+              for task, result in report["tasks"].items():
+                  where = f"{path}:{task}"
+                  for key in ("assurance", "checks", "evidence"):
+                      errors = problems(result["reference_" + key], SCHEMA["properties"][key], f"{where}.{key}")
+                      if errors:
+                          raise SystemExit("\n".join(errors))
+                  evidence = result["reference_evidence"]
+                  passing = {item["class"] for item in evidence if item["status"] == "pass"}
+                  if (result["reference_assurance"] not in passing
+                          or False in result["reference_checks"].values()
+                          or any(item["status"] == "fail" for item in evidence)):
+                      raise SystemExit(f"{where}: reference checks or evidence contradict the verdict")
+              print(f"{path}: receipt summaries OK")
+          PY
+      - name: Validate full receipts and probe-design fixture verdicts
+        run: |
+          python3 scripts/grade_local.py probe-design oracle --print > "$RUNNER_TEMP/oracle.json"
+          python3 scripts/grade_local.py probe-design starter --print > "$RUNNER_TEMP/starter.json"
+          shopt -s nullglob
+          python3 scripts/validate_receipt.py "$RUNNER_TEMP/oracle.json" "$RUNNER_TEMP/starter.json" \
+            qa/reports/*receipt*.json qa/fixtures/*receipt*.json
+          jq -e '._exit == 0 and .passed and ._reward_file == "1"' "$RUNNER_TEMP/oracle.json"
+          jq -e '._exit == 0 and .assurance == "REFUTED" and ._reward_file == "0"' "$RUNNER_TEMP/starter.json"
+      - name: Verify the committed site is up to date
+        run: |
+          git ls-files --error-unmatch docs/index.html
+          python3 scripts/build_site.py --check
+          git diff --exit-code -- docs/index.html
+      - name: Run script and contract tests
+        run: python3 -m unittest discover -s scripts/tests
+
   qa:
+    # Keep privileged QA on main pushes, pull requests and manual runs only.
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     # The kernel tier loads candidate BPF into the running kernel, so it runs only on
     # a machine that is thrown away after the job.
     runs-on: ubuntu-24.04

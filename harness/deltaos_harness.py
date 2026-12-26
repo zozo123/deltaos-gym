@@ -84,8 +84,16 @@ def rng(seed: str, stream: str) -> random.Random:
 
 # --------------------------------------------------------------------------- artifacts
 
+def _artifact_name(name: str) -> bool:
+    """Receipts identify files by a single name, never a path through the workspace."""
+    return (isinstance(name, str) and bool(name.strip()) and name not in (".", "..")
+            and not re.search(r"[/\\\x00-\x1f\x7f\ud800-\udfff]", name))
+
+
 def read_artifact(name: str, *, max_bytes: int = 200_000) -> bytes:
     """Read one agent artifact as data. Symlinks, devices and oversized files are refused."""
+    if not _artifact_name(name):
+        raise Reject("invalid_artifact_name", artifact=name)
     path = WORKSPACE / name
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -140,6 +148,8 @@ class Sandbox:
         self.separated = LINUX and os.geteuid() == 0
         self.uid = int(os.environ.get("DELTAOS_SANDBOX_UID", "65534")) if self.separated else os.getuid()
         self.gid = int(os.environ.get("DELTAOS_SANDBOX_GID", str(self.uid))) if self.separated else os.getgid()
+        if self.separated and not 0 < self.uid < 2**32 - 1:
+            raise GraderError("DELTAOS_SANDBOX_UID must be a non-root user ID")
         self.root = pathlib.Path(tempfile.mkdtemp(prefix="deltaos-sbx-"))
         os.chmod(self.root, 0o711)
         self.dir = self.root / "box"
@@ -299,7 +309,7 @@ def tool_version(name: str, flag: str = "--version") -> str | None:
     if not exe:
         return None
     try:
-        out = subprocess.run([exe, flag], capture_output=True, text=True, timeout=20)
+        out = subprocess.run([exe, flag], capture_output=True, text=True, errors="replace", timeout=20)
         lines = (out.stdout or out.stderr).strip().splitlines()
         return lines[0].strip() if lines else ""
     except (OSError, subprocess.SubprocessError):
@@ -615,9 +625,24 @@ def kernel_tier_decision() -> tuple[bool, str]:
 
 # --------------------------------------------------------------------------- receipt
 
+def _grader_files(directory):
+    # Unlike a recursive glob, do not silently skip directories we cannot read.
+    for path in sorted(directory.iterdir()):
+        if path.name == "__pycache__":
+            continue
+        if path.is_symlink():
+            raise GraderError(f"symlink in grader directory: {path}")
+        if path.is_dir():
+            yield from _grader_files(path)
+        elif path.is_file():
+            yield path
+        else:
+            raise GraderError(f"not a regular grader file: {path}")
+
+
 def grader_digest() -> str:
     digest = hashlib.sha256()
-    for path in sorted(p for p in TESTS.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+    for path in _grader_files(TESTS):
         digest.update(path.relative_to(TESTS).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -635,45 +660,74 @@ class Receipt:
         self.error: str | None = None
         self.degraded = False
         self.extra: dict[str, object] = {}
-        self.isolation: dict = {}
+        self.isolation = {"mode": "same-uid", "uid": os.getuid(), "trusted_dirs_locked": False}
         self.task_id, self.model, self.seed = task_id, model, seed
         self.episode_id = os.environ.get("DELTAOS_EPISODE_ID") or secrets.token_hex(8)
         self.kernel_profile: str | None = None
 
     def artifact(self, name: str, data: bytes):
+        if not _artifact_name(name):
+            raise GraderError(f"invalid artifact name: {name!r}")
+        if any(item["path"] == name for item in self.artifacts):
+            raise GraderError(f"duplicate artifact name: {name!r}")
         self.artifacts.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
 
     def check(self, name: str, value):
-        """True, False, or a string starting with NOT_RUN for an optional tier that did not run."""
-        self.checks[name] = value
+        """True, False, or NOT_RUN with an optional reason for a skipped tier."""
+        if not isinstance(name, str) or not name.strip():
+            raise GraderError("check name must be a nonempty string")
+        if not (isinstance(value, bool) or isinstance(value, str)
+                and re.fullmatch(r"NOT_RUN(?::[^\S\r\n]*\S[^\r\n]*)?", value)):
+            raise GraderError(f"check {name!r}: expected a boolean or NOT_RUN, got {value!r}")
+        # A later sample cannot erase an earlier failure.
+        if self.checks.get(name) is not False:
+            self.checks[name] = value
 
     def add_evidence(self, cls: str, claim: str, status: str, scope: str = "", **detail):
-        assert cls in EVIDENCE_CLASSES and status in ("pass", "fail", "not_run")
+        if cls not in EVIDENCE_CLASSES or status not in ("pass", "fail", "not_run"):
+            raise GraderError(f"invalid evidence class {cls!r} or status {status!r}")
+        if not isinstance(claim, str) or not claim.strip() or not isinstance(scope, str):
+            raise GraderError("evidence needs a nonempty claim and a string scope")
         item = {"class": cls, "claim": claim, "status": status, "scope": scope}
         if detail:
             item["detail"] = detail
         self.evidence.append(item)
 
-    def _assurance(self, passed: bool) -> str:
+    def _verdict(self, passed: bool):
+        """Return the assurance, counterexample and error. Missing data is not a refutation."""
         if self.error is not None:
-            return "UNKNOWN"
-        if not passed:
-            return "REFUTED"
+            return "UNKNOWN", None, self.error
+        if self.counterexample is not None:
+            return "REFUTED", self.counterexample, None
+        failed = [k for k, v in self.checks.items() if v is False]
+        if failed:
+            return "REFUTED", {"reason": "check_failed", "failed": failed}, None
+        claims = [e["claim"] for e in self.evidence if e["status"] == "fail"]
+        if claims:
+            return "REFUTED", {"reason": "evidence_failed", "claims": claims}, None
+        if not passed or not any(v is True for v in self.checks.values()):
+            return "UNKNOWN", None, "grader did not report a passing check"
+        if not self.artifacts:
+            return "UNKNOWN", None, "grader did not record an artifact"
         held = [e["class"] for e in self.evidence if e["status"] == "pass"]
-        return max(held, key=EVIDENCE_CLASSES.index) if held else "UNKNOWN"
+        if not held:
+            return "UNKNOWN", None, "grader did not record passing evidence"
+        return max(held, key=EVIDENCE_CLASSES.index), None, None
 
-    def document(self, passed: bool) -> dict:
+    def document(self, passed: bool = True) -> dict:
+        assurance, counterexample, error = self._verdict(passed)
+        passed = assurance in EVIDENCE_CLASSES
         manifest = hashlib.sha256()
         for item in self.artifacts:
             manifest.update(f"{item['sha256']}  {item['path']}\n".encode())
         single = self.artifacts[0]["sha256"] if len(self.artifacts) == 1 else manifest.hexdigest()
-        return {
+        document = {
             "schema": RECEIPT_SCHEMA,
             "task_id": self.task_id,
             "episode_id": self.episode_id,
             "reward": 1 if passed else 0,
             "passed": passed,
-            "assurance": self._assurance(passed),
+            "assurance": assurance,
             "evidence": self.evidence,
             "checks": self.checks,
             "artifact_sha256": single,
@@ -687,19 +741,24 @@ class Receipt:
                 "gcc": tool_version("gcc"), "clang": tool_version("clang"), "cbmc": tool_version("cbmc"),
             },
             "degraded": self.degraded,
-            "counterexample": self.counterexample,
-            "error": self.error,
+            "counterexample": counterexample,
+            "error": error,
             "kernel_profile": self.kernel_profile,
             "runtime_ms": int((time.monotonic() - self._started) * 1000),
             "trace_uri": None,
-            **self.extra,
         }
+        for key in self.extra:
+            if not isinstance(key, str) or key in document:
+                raise GraderError(f"invalid or reserved receipt field: {key!r}")
+        document.update(self.extra)
+        return document
 
 
 def _write_atomic(path: pathlib.Path, text: str):
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = pathlib.Path(directory) / path.name
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
 
 
 class Context:
@@ -723,39 +782,61 @@ class Context:
         return False
 
 
-def run_grader(task_id: str, model: str, body) -> int:
-    """Run `body(ctx)` and always leave reward.txt, receipt.json and feedback.json behind.
-
-    The body registers checks and evidence and raises Reject for a wrong candidate.
-    The run passes only if at least one check is True and none is False.
-    """
-    LOGS.mkdir(parents=True, exist_ok=True)
-    _write_atomic(LOGS / "reward.txt", "0\n")       # fail closed before anything else can happen
-    ctx = Context(task_id, model)
-    ctx.receipt.isolation["trusted_dirs_locked"] = lock_down()
-    receipt = ctx.receipt
+def _grade(task_id: str, model: str, body) -> Receipt:
+    receipt = None
     try:
+        ctx = Context(task_id, model)
+        receipt = ctx.receipt
         try:
+            receipt.isolation["trusted_dirs_locked"] = lock_down()
+            if ctx.sandbox.separated and not receipt.isolation["trusted_dirs_locked"]:
+                raise GraderError("could not lock the tests and verdict directories")
             body(ctx)
         finally:
             ctx.sandbox.close()
-        values = list(receipt.checks.values())
-        passed = any(v is True for v in values) and not any(v is False for v in values)
-        if not passed and receipt.counterexample is None:
-            receipt.counterexample = {"reason": "check_failed",
-                                      "failed": [k for k, v in receipt.checks.items() if v is False]}
     except Reject as rejection:
-        passed = False
         receipt.counterexample = rejection.detail
     except Exception as exc:                          # includes GraderError: no verdict
-        passed = False
+        if receipt is None:                           # sandbox setup failed
+            receipt = Receipt(task_id, model, episode_seed())
         where = traceback.extract_tb(exc.__traceback__)[-1]
         receipt.error = f"{type(exc).__name__}: {exc} (at {pathlib.Path(where.filename).name}:{where.lineno})"[:2000]
-    document = receipt.document(passed)
-    text = json.dumps(document, indent=2, default=str) + "\n"
-    _write_atomic(LOGS / "receipt.json", text)
-    _write_atomic(LOGS / "feedback.json", text)
-    _write_atomic(LOGS / "reward.txt", "1\n" if passed else "0\n")
+    return receipt
+
+
+def _render(receipt):
+    try:
+        document = receipt.document()
+        text = json.dumps(document, indent=2, allow_nan=False, default=str)
+    except (GraderError, ValueError, TypeError, RecursionError) as exc:
+        # A bad extension or diagnostic must not turn into an invalid success.
+        receipt.error = f"cannot encode receipt: {exc}"[:2000]
+        receipt.extra.clear()
+        receipt.evidence.clear()
+        document = receipt.document(False)
+        text = json.dumps(document, indent=2, allow_nan=False)
+    return document, text + "\n"
+
+
+def run_grader(task_id: str, model: str, body) -> int:
+    """Run body(ctx). Publish a positive reward only after both records are complete.
+
+    A pass needs an artifact, a true check and passing evidence. No check or
+    evidence may fail, and the grader must report neither an error nor a rejection.
+    """
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        _write_atomic(LOGS / "reward.txt", "0\n")
+        # An interrupted rerun must not leave the previous passing receipt in place.
+        for name in ("receipt.json", "feedback.json"):
+            (LOGS / name).unlink(missing_ok=True)
+        document, text = _render(_grade(task_id, model, body))
+        _write_atomic(LOGS / "feedback.json", text)
+        _write_atomic(LOGS / "receipt.json", text)
+        _write_atomic(LOGS / "reward.txt", f"{document['reward']}\n")
+    except (OSError, GraderError, ValueError, TypeError, RecursionError) as exc:
+        print(f"cannot publish grading result: {exc}", file=sys.stderr)
+        return 1
     summary = {k: document[k] for k in ("task_id", "reward", "assurance", "seed", "runtime_ms")}
     summary["checks"] = document["checks"]
     if document["counterexample"]:

@@ -73,7 +73,14 @@ static void list_descriptors(void) {
         list_errno = errno ? errno : EIO;
         return;
     }
-    while ((entry = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+            if (errno == EINTR) continue;
+            list_errno = errno;    /* only zero means a complete scan */
+            break;
+        }
         char *end;
         long fd = strtol(entry->d_name, &end, 10);
         if (end == entry->d_name || *end != '\0' || fd == dirfd(dir)) continue;
@@ -81,11 +88,16 @@ static void list_descriptors(void) {
         if (listed == MAX_LISTED) continue;
         struct seen *slot = &table[listed++];
         slot->fd = (int)fd;
-        slot->cloexec = (fcntl((int)fd, F_GETFD) & FD_CLOEXEC) ? 1 : 0;
-        ssize_t n = readlinkat(dirfd(dir), entry->d_name, slot->target, MAX_TARGET);
-        slot->len = n < 0 ? -errno : (int)n;
+        int flags = TEMP_FAILURE_RETRY(fcntl(slot->fd, F_GETFD));
+        if (flags < 0) {
+            list_errno = errno;
+            break;
+        }
+        slot->cloexec = !!(flags & FD_CLOEXEC);
+        ssize_t n = TEMP_FAILURE_RETRY(readlinkat(dirfd(dir), entry->d_name, slot->target, MAX_TARGET));
+        slot->len = n < 0 ? -errno : n == MAX_TARGET ? -ENAMETOOLONG : (int)n;
     }
-    closedir(dir);
+    if (closedir(dir) != 0 && !list_errno) list_errno = errno;
 }
 
 static void put_hex(FILE *out, const unsigned char *bytes, size_t count) {
@@ -110,14 +122,18 @@ static long elapsed_ms(const struct timespec *since) {
 /* Write a whole small file under a temporary name, then rename it into place. */
 static FILE *begin(char *tmp, size_t size, const char *name, int index) {
     snprintf(tmp, size, "%s/%s.%d.tmp", RECEIPT_DIR, name, index);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    return fd < 0 ? NULL : fdopen(fd, "w");
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return NULL;
+    FILE *out = fdopen(fd, "w");
+    if (out == NULL) close(fd);
+    return out;
 }
 
 static int commit(FILE *out, const char *tmp, const char *name, int index) {
     char path[sizeof(RECEIPT_DIR) + 64];
     snprintf(path, sizeof path, "%s/%s.%d", RECEIPT_DIR, name, index);
-    if (ferror(out) || fclose(out) != 0) return -1;
+    int failed = ferror(out);
+    if (fclose(out) != 0 || failed) return -1;
     return rename(tmp, path);
 }
 
@@ -130,18 +146,30 @@ int main(void) {
     unsigned char data[MAX_READ];
     int index, released = 0;
 
+    if (prctl(PR_SET_DUMPABLE, 0) < 0) return 125;
     list_descriptors();
     umask(077);
     sigemptyset(&none);
-    sigprocmask(SIG_SETMASK, &none, NULL);
+    if (sigprocmask(SIG_SETMASK, &none, NULL) < 0) return 125;
 
     int fd = open(RECEIPT_DIR "/case", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 125;
-    ssize_t got = read(fd, &c, sizeof c);
+    ssize_t got = TEMP_FAILURE_RETRY(read(fd, &c, sizeof c));
     close(fd);
     if (got != (ssize_t)sizeof c || memcmp(c.magic, "DOSCASE1", 8) != 0 ||
-        memcmp(c.nonce, RUN_NONCE, 32) != 0)
+        memcmp(c.nonce, RUN_NONCE, 32) != 0 || c.nbytes > MAX_READ)
         return 125;
+
+    /* Reserve the start before touching the shared file offset. A second
+     * start counts even if it never finishes writing its observation. */
+    for (index = 0; index < MAX_STARTS; index++) {
+        snprintf(path, sizeof path, "%s/slot.%d", RECEIPT_DIR, index);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return 124;
+    }
+    if (index == MAX_STARTS) return 124;
+    close(fd);
 
     /* Descriptor 3, as found. */
     int stat_errno = fstat(3, &info) == 0 ? 0 : errno;
@@ -156,7 +184,7 @@ int main(void) {
     size_t read_count = 0;
     if (stat_errno == 0 && S_ISREG(info.st_mode) && (uint64_t)info.st_dev == c.dev &&
         (uint64_t)info.st_ino == c.ino) {
-        size_t want = c.nbytes > MAX_READ ? MAX_READ : c.nbytes;
+        size_t want = c.nbytes;
         read_state = 0;
         while (read_count < want) {
             ssize_t n = read(3, data + read_count, want - read_count);
@@ -166,16 +194,6 @@ int main(void) {
             read_count += (size_t)n;
         }
     }
-
-    /* Which start of the worker is this, within the case? */
-    for (index = 0; index < MAX_STARTS; index++) {
-        snprintf(path, sizeof path, "%s/slot.%d", RECEIPT_DIR, index);
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd >= 0) break;
-        if (errno != EEXIST) return 124;
-    }
-    if (index == MAX_STARTS) return 124;
-    close(fd);
 
     FILE *out = begin(tmp, sizeof tmp, "observed", index);
     if (out == NULL) return 124;
@@ -215,14 +233,14 @@ int main(void) {
 
     out = begin(tmp, sizeof tmp, "finished", index);
     if (out == NULL) return 124;
-    fprintf(out, "finished %llu %s %d\n", (unsigned long long)c.case_id, RUN_NONCE, released);
+    fprintf(out, "finished %llu %s %d %ld %d %u %u\n", (unsigned long long)c.case_id, RUN_NONCE,
+            index, (long)getpid(), released, c.exit_code, c.kill_signal);
     if (commit(out, tmp, "finished", index) != 0) return 124;
 
     if (c.kill_signal) {
         int sig = (int)c.kill_signal;
         sigset_t one;
-        prctl(PR_SET_DUMPABLE, 0);      /* never a core file, whatever the signal */
-        signal(sig, SIG_DFL);
+        if (sig != SIGKILL && signal(sig, SIG_DFL) == SIG_ERR) _exit(125);
         sigemptyset(&one);
         sigaddset(&one, sig);
         sigprocmask(SIG_UNBLOCK, &one, NULL);

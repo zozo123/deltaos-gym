@@ -24,7 +24,9 @@ import sys
 
 
 def send(fd, message):
-    os.write(fd, (json.dumps(message) + "\n").encode())
+    view = memoryview((json.dumps(message) + "\n").encode())
+    while view:
+        view = view[os.write(fd, view):]
 
 
 def receive(fd):
@@ -39,6 +41,7 @@ def receive(fd):
 
 def build_layout(objects, stage_base):
     """Open every object, then place each of its descriptors at the exact number asked for."""
+    targets = {slot["fd"] for item in objects for slot in item["slots"]}
     staged = []
     for item in objects:
         kind = item["kind"]
@@ -56,6 +59,8 @@ def build_layout(objects, stage_base):
         parked = []
         for fd in opened:                       # out of the way of every target number
             parked.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, stage_base))
+            if parked[-1] in targets:
+                raise ValueError("staging descriptor overlaps the layout")
             os.close(fd)
         staged.append((item, parked))
     for item, parked in staged:
@@ -98,10 +103,13 @@ def trusted_launch(worker, fd, limit, fault):
 
 def main():
     inherited_in, inherited_out, control_in, control_out = (int(arg) for arg in sys.argv[1:5])
-    os.dup2(inherited_in, control_in, inheritable=False)
-    os.dup2(inherited_out, control_out, inheritable=False)
+    # Move both pipes out of the way first, even if a passed number is a target.
+    pipes = os.dup(inherited_in), os.dup(inherited_out)
     os.close(inherited_in)
     os.close(inherited_out)
+    for source, target in zip(pipes, (control_in, control_out)):
+        os.dup2(source, target, inheritable=False)
+        os.close(source)
 
     alarms = [0]
 
@@ -118,7 +126,7 @@ def main():
         send(control_out, {"error": "%s: %s" % (type(exc).__name__, exc)})
         return 2
     send(control_out, {"ready": True, "pid": os.getpid()})
-    if receive(control_in) is None:
+    if receive(control_in) != {"go": True}:
         return 2
 
     # ---- from here on the candidate's code may be running in this process
@@ -135,16 +143,19 @@ def main():
             send(control_out, {"load_error": "%s: %s" % (type(exc).__name__, exc)})
             return 3
     if setup.get("alarm_seconds"):
-        signal.signal(signal.SIGALRM, on_alarm)     # Python installs it without SA_RESTART
+        signal.signal(signal.SIGALRM, on_alarm)
+        signal.siginterrupt(signal.SIGALRM, True)
         signal.setitimer(signal.ITIMER_REAL, setup["alarm_seconds"], setup["alarm_seconds"])
-    if function is not None:
-        returned = function(worker.encode(), fd)
-    else:
-        returned = trusted_launch(worker, fd, setup["nofile"], launcher.get("fault"))
-    signal.setitimer(signal.ITIMER_REAL, 0, 0)
+    try:
+        if function is not None:
+            returned = function(worker.encode(), fd)
+        else:
+            returned = trusted_launch(worker, fd, setup["nofile"], launcher.get("fault"))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0, 0)
     send(control_out, {"returned": returned, "alarms": alarms[0]})
-    receive(control_in)                             # stay as we are until the grader has looked
-    return 0
+    # Stay alive with the original table until the grader has looked.
+    return 0 if receive(control_in) == {"done": True} else 2
 
 
 if __name__ == "__main__":
